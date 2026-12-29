@@ -307,7 +307,8 @@ async fn main() {
               include_str!("../../migrations/0003_documents.sql"),
               include_str!("../../migrations/0004_reading.sql"),
               include_str!("../../migrations/0005_doing.sql"),
-              include_str!("../../migrations/0006_focus.sql")] {
+              include_str!("../../migrations/0006_focus.sql"),
+              include_str!("../../migrations/0007_views.sql")] {
         sqlx::raw_sql(m).execute(&pool).await.expect("迁移失败");
     }
 
@@ -363,6 +364,9 @@ async fn main() {
         .route("/api/commands/focus-resume", post(focus_resume))
         .route("/api/commands/focus-end", post(focus_end))
         .route("/api/commands/focus-backfill", post(focus_backfill))
+        .route("/api/calendar", get(calendar))
+        .route("/api/views", get(list_views))
+        .route("/api/commands/create-view", post(create_view))
         .fallback_service(ServeDir::new(&static_dir)
             .fallback(ServeFile::new(index)))
         .with_state(state);
@@ -1387,4 +1391,93 @@ async fn focus_stats(State(s): State<AppState>, headers: HeaderMap,
         .map(|i| i["seconds"].as_f64().unwrap_or(0.0)).sum();
     Json(serde_json::json!({"from": from, "to": to,
         "total_seconds": total, "items": items})).into_response()
+}
+
+// ---------- T04 时间投影 / T05 保存视角 ----------
+
+/// 日历投影：事件点与时间块分层返回，不合并语义
+async fn calendar(State(s): State<AppState>, headers: HeaderMap,
+                  Query(q): Query<HashMap<String, String>>) -> impl IntoResponse {
+    if !authed(&s, &headers) { return unauthorized().into_response(); }
+    let parse = |k: &str| q.get(k)
+        .and_then(|v| DateTime::parse_from_rfc3339(v).ok())
+        .map(|d| d.with_timezone(&Utc));
+    let (Some(from), Some(to)) = (parse("from"), parse("to")) else {
+        return (StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": "需要 from/to"}))).into_response();
+    };
+    let events = sqlx::query(
+        "SELECT e.id, e.action, e.subject_id, e.occurred_at, \
+         COALESCE(c.name, t.name, b.title, rp.name, pr.name, pd.name, tl.title, i.text, '') AS title \
+         FROM events e \
+         LEFT JOIN concepts c ON c.object_id = e.subject_id \
+         LEFT JOIN theories t ON t.object_id = e.subject_id \
+         LEFT JOIN books b ON b.object_id = e.subject_id \
+         LEFT JOIN reading_plans rp ON rp.object_id = e.subject_id \
+         LEFT JOIN projects pr ON pr.object_id = e.subject_id \
+         LEFT JOIN products pd ON pd.object_id = e.subject_id \
+         LEFT JOIN timeline_objects tl ON tl.object_id = e.subject_id \
+         LEFT JOIN inbox_items i ON i.object_id = e.subject_id \
+         WHERE e.occurred_at >= $1 AND e.occurred_at < $2 ORDER BY e.occurred_at")
+        .bind(from).bind(to).fetch_all(&s.pool).await.unwrap_or_default();
+    let blocks = sqlx::query(
+        "SELECT tb.id, tb.target_id, lower(tb.span) AS start, \
+         CASE WHEN upper(tb.span) IS NULL THEN NULL ELSE upper(tb.span) END AS end, \
+         tb.status, COALESCE(b.title, pr.name, '独立专注') AS title \
+         FROM time_blocks tb \
+         LEFT JOIN books b ON b.object_id = tb.target_id \
+         LEFT JOIN projects pr ON pr.object_id = tb.target_id \
+         WHERE tb.status IN ('open','confirmed') \
+           AND tb.span && tstzrange($1,$2,'[)') ORDER BY lower(tb.span)")
+        .bind(from).bind(to).fetch_all(&s.pool).await.unwrap_or_default();
+    Json(serde_json::json!({
+        "from": from, "to": to,
+        "events": events.iter().map(|r| serde_json::json!({
+            "id": r.get::<Uuid, _>("id"), "action": r.get::<String, _>("action"),
+            "subject_id": r.get::<Option<Uuid>, _>("subject_id"),
+            "title": r.get::<String, _>("title"),
+            "occurred_at": r.get::<DateTime<Utc>, _>("occurred_at"),
+        })).collect::<Vec<_>>(),
+        "blocks": blocks.iter().map(|r| serde_json::json!({
+            "id": r.get::<Uuid, _>("id"),
+            "target_id": r.get::<Option<Uuid>, _>("target_id"),
+            "title": r.get::<String, _>("title"),
+            "start": r.get::<DateTime<Utc>, _>("start"),
+            "end": r.get::<Option<DateTime<Utc>>, _>("end"),
+            "status": r.get::<String, _>("status"),
+        })).collect::<Vec<_>>(),
+    })).into_response()
+}
+
+async fn list_views(State(s): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if !authed(&s, &headers) { return unauthorized().into_response(); }
+    let rows = sqlx::query("SELECT id, name, view_kind, filter FROM saved_views ORDER BY created_at")
+        .fetch_all(&s.pool).await.unwrap_or_default();
+    Json(serde_json::json!({"views": rows.iter().map(|r| serde_json::json!({
+        "id": r.get::<Uuid, _>("id"), "name": r.get::<String, _>("name"),
+        "view_kind": r.get::<String, _>("view_kind"),
+        "filter": r.get::<serde_json::Value, _>("filter"),
+    })).collect::<Vec<_>>()})).into_response()
+}
+
+#[derive(Deserialize)]
+struct CreateViewReq { command_id: String, name: String,
+                       view_kind: Option<String>, filter: Option<serde_json::Value> }
+
+async fn create_view(State(s): State<AppState>, headers: HeaderMap,
+                     Json(req): Json<CreateViewReq>) -> impl IntoResponse {
+    if !authed(&s, &headers) { return unauthorized().into_response(); }
+    let name = req.name.trim().to_string();
+    let payload = serde_json::json!({"op": "create_view", "name": name});
+    let kind = req.view_kind.clone().unwrap_or_else(|| "objects".into());
+    let filter = req.filter.clone().unwrap_or_else(|| serde_json::json!({}));
+    let result = run_command(&s, &req.command_id, &payload, |mut tx| async move {
+        let id = Uuid::new_v4();
+        sqlx::query("INSERT INTO saved_views (id, name, view_kind, filter) VALUES ($1,$2,$3,$4)")
+            .bind(id).bind(&name).bind(&kind).bind(&filter)
+            .execute(&mut *tx).await?;
+        Ok((tx, serde_json::json!({"id": id, "name": name})))
+    }).await;
+    match result { Ok(v) => (StatusCode::CREATED, Json(v)).into_response(),
+                   Err(e) => e.into_response() }
 }
