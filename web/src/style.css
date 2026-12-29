@@ -38,3 +38,7 @@ main { flex: 1; max-width: 760px; margin: 0 auto; padding: 48px 32px; width: 100
 .chip { background: #efefed; color: #37352f; padding: 2px 8px; margin-left: 4px; font-size: 13px; }
 .chip:hover { background: #e3e2e0; }
 .comment { padding: 8px 10px; background: #f7f7f5; border-radius: 6px; margin: 6px 0; font-size: 15px; }
+.focus-box { margin: 16px 8px 4px; padding: 10px; background: #fff; border: 1px solid #efefed; border-radius: 8px; }
+.focus-title { font-size: 13px; color: #9b9a97; }
+.focus-time { font-size: 24px; font-variant-numeric: tabular-nums; margin: 2px 0 6px; }
+.focus-actions { display: flex; gap: 4px; }

@@ -29,6 +29,22 @@ function App() {
   const [mastery, setMastery] = useState<any>(null)
   const [relations, setRelations] = useState<Relation[]>([])
   const [commentInput, setCommentInput] = useState('')
+  const [focus, setFocus] = useState<any>(null)
+  const [tick, setTick] = useState(0)
+  const loadFocus = async () => setFocus(await api('/api/focus/current'))
+  useEffect(() => { if (authed) { loadFocus(); const t = setInterval(() => setTick(x => x + 1), 1000); return () => clearInterval(t) } }, [authed])
+  const focusCmd = async (path: string, extra: any = {}) => {
+    await api(path, { method: 'POST', body: JSON.stringify({ command_id: cmdId(), ...extra }) })
+    await loadFocus()
+  }
+  const focusElapsed = () => {
+    if (!focus?.session_id) return ''
+    let secs = focus.confirmed_seconds || 0
+    if (focus.status === 'running' && focus.block_start)
+      secs += (Date.now() - new Date(focus.block_start).getTime()) / 1000
+    const m = Math.floor(secs / 60), sec = Math.floor(secs % 60)
+    return `${String(m).padStart(2, '0')}:${String(sec).padStart(2, '0')}`
+  }
   const [error, setError] = useState('')
 
   const load = async () => {
@@ -91,6 +107,24 @@ function App() {
           <button key={k} className={view === k ? 'nav active' : 'nav'}
                   onClick={() => { setView(k); setSelected(null) }}>{label}</button>
         ))}
+        <div className="focus-box">
+          {focus?.session_id ? (
+            <>
+              <div className="focus-title">{focus.target_title || '独立专注'}</div>
+              <div className="focus-time">{focusElapsed()}{tick ? '' : ''}</div>
+              <div className="focus-actions">
+                {focus.status === 'running'
+                  ? <button className="chip" onClick={() => focusCmd('/api/commands/focus-pause', { session_id: focus.session_id })}>暂停</button>
+                  : <button className="chip" onClick={() => focusCmd('/api/commands/focus-resume', { session_id: focus.session_id })}>恢复</button>}
+                <button className="chip" onClick={() => focusCmd('/api/commands/focus-end', { session_id: focus.session_id })}>结束</button>
+              </div>
+            </>
+          ) : (
+            <button className="nav" onClick={() => focusCmd('/api/commands/focus-start')}>
+              ▶ 开始专注
+            </button>
+          )}
+        </div>
         <div className="spacer" />
         <a className="nav" href="/api/export">⬇ 导出数据</a>
       </aside>
