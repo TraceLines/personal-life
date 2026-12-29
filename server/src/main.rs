@@ -252,41 +252,27 @@ async fn list_events(State(s): State<AppState>, headers: HeaderMap) -> impl Into
 
 async fn export(State(s): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
     if !authed(&s, &headers) { return unauthorized().into_response(); }
-    let objects = sqlx::query(
-        "SELECT o.id, o.kind, o.policy_id, o.created_at, o.updated_at, o.revision, \
-         o.archived_at, c.name, c.short_definition, i.item_kind, i.text, i.status \
-         FROM objects o LEFT JOIN concepts c ON c.object_id = o.id \
-         LEFT JOIN inbox_items i ON i.object_id = o.id ORDER BY o.created_at")
-        .fetch_all(&s.pool).await.unwrap_or_default();
-    let objs: Vec<_> = objects.iter().map(|r| serde_json::json!({
-        "id": r.get::<Uuid, _>("id"), "kind": r.get::<String, _>("kind"),
-        "policy_id": r.get::<String, _>("policy_id"),
-        "created_at": r.get::<DateTime<Utc>, _>("created_at"),
-        "updated_at": r.get::<DateTime<Utc>, _>("updated_at"),
-        "revision": r.get::<i64, _>("revision"),
-        "archived_at": r.get::<Option<DateTime<Utc>>, _>("archived_at"),
-        "name": r.get::<Option<String>, _>("name"),
-        "short_definition": r.get::<Option<String>, _>("short_definition"),
-        "item_kind": r.get::<Option<String>, _>("item_kind"),
-        "text": r.get::<Option<String>, _>("text"),
-        "status": r.get::<Option<String>, _>("status"),
-    })).collect();
-    let events = sqlx::query("SELECT id, action, subject_id, actor, occurred_at, command_id \
-                              FROM events ORDER BY occurred_at")
-        .fetch_all(&s.pool).await.unwrap_or_default();
-    let evs: Vec<_> = events.iter().map(|r| serde_json::json!({
-        "id": r.get::<Uuid, _>("id"), "action": r.get::<String, _>("action"),
-        "subject_id": r.get::<Uuid, _>("subject_id"),
-        "actor": r.get::<String, _>("actor"),
-        "occurred_at": r.get::<DateTime<Utc>, _>("occurred_at"),
-        "command_id": r.get::<String, _>("command_id"),
-    })).collect();
+    let mut tables = serde_json::Map::new();
+    for table in ["objects", "concepts", "inbox_items", "events",
+                  "theories", "outline_entries", "relation_types", "relations",
+                  "comments", "mastery_changes", "documents", "bindings",
+                  "books", "reading_plans", "reading_plan_entries", "readings",
+                  "excerpts", "reading_reflections", "products", "projects",
+                  "tasks", "timeline_objects", "timeline_entries",
+                  "focus_sessions", "time_blocks", "saved_views"] {
+        let q = format!(
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM {table} t");
+        let raw: String = sqlx::query_scalar(&q)
+            .fetch_one(&s.pool).await.unwrap_or_else(|_| "[]".into());
+        tables.insert(table.to_string(),
+            serde_json::from_str(&raw).unwrap_or(serde_json::json!([])));
+    }
     let mut h = HeaderMap::new();
     h.insert(header::CONTENT_DISPOSITION,
              "attachment; filename=\"personal-life-export.json\"".parse().unwrap());
     (h, Json(serde_json::json!({
-        "format_version": 1, "exported_at": Utc::now(),
-        "objects": objs, "events": evs,
+        "format": "personal-life-export", "version": 1,
+        "exported_at": Utc::now(), "tables": tables,
     }))).into_response()
 }
 
@@ -367,6 +353,7 @@ async fn main() {
         .route("/api/calendar", get(calendar))
         .route("/api/views", get(list_views))
         .route("/api/commands/create-view", post(create_view))
+        .route("/api/status", get(status_page))
         .fallback_service(ServeDir::new(&static_dir)
             .fallback(ServeFile::new(index)))
         .with_state(state);
@@ -1480,4 +1467,31 @@ async fn create_view(State(s): State<AppState>, headers: HeaderMap,
     }).await;
     match result { Ok(v) => (StatusCode::CREATED, Json(v)).into_response(),
                    Err(e) => e.into_response() }
+}
+
+/// 状态页：存储、对象计数、文档缺失、开放时间块（异常恢复提示）
+async fn status_page(State(s): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if !authed(&s, &headers) { return unauthorized().into_response(); }
+    let count = |q: &'static str| {
+        let pool = s.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(q).fetch_one(&pool).await.unwrap_or(-1)
+        }
+    };
+    let objects = count("SELECT COUNT(*) FROM objects").await;
+    let events = count("SELECT COUNT(*) FROM events").await;
+    let blocks = count("SELECT COUNT(*) FROM time_blocks WHERE status='confirmed'").await;
+    let open_blocks = count("SELECT COUNT(*) FROM time_blocks WHERE status='open'").await;
+    let docs = count("SELECT COUNT(*) FROM documents").await;
+    let db_size: i64 = sqlx::query_scalar(
+        "SELECT pg_database_size(current_database())")
+        .fetch_one(&s.pool).await.unwrap_or(-1);
+    Json(serde_json::json!({
+        "objects": objects, "events": events,
+        "confirmed_time_blocks": blocks,
+        "open_time_blocks": open_blocks,
+        "documents": docs, "database_bytes": db_size,
+        "docs_dir": s.docs_dir,
+        "server_now": Utc::now(),
+    })).into_response()
 }
