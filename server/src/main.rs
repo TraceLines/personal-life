@@ -77,6 +77,7 @@ async fn main() {
         .route("/api/commands/create-document", post(contexts::documents::create_document))
         .route("/api/contexts::documents::search", get(contexts::documents::search))
         .route("/api/books/{id}", get(contexts::reading::get_book))
+        .route("/api/plans/{id}", get(contexts::reading::get_plan))
         .route("/api/commands/create-book", post(contexts::reading::create_book))
         .route("/api/commands/create-reading-plan", post(contexts::reading::create_reading_plan))
         .route("/api/commands/add-plan-entry", post(contexts::reading::add_plan_entry))

@@ -2,23 +2,12 @@ import React, { useEffect, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import './style.css'
 
-type Obj = { id: string; kind: string; title: string; created_at: string }
-type Theory = { id: string; name: string; layer: number }
-type OutlineEntry = { id: string; concept_id: string | null; group_name: string | null; concept_name: string | null }
-type Relation = { id: string; type_key: string; from_id: string; to_id: string; from_title: string; to_title: string }
-type Ev = { id: string; action: string; title: string; occurred_at: string; subject_id: string }
-
-const api = async (path: string, init?: RequestInit) => {
-  const r = await fetch(path, { headers: { 'Content-Type': 'application/json' }, ...init })
-  if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || r.statusText)
-  return r.json()
-}
-const cmdId = () => crypto.randomUUID()
+import { api, cmdId, Obj, Theory, OutlineEntry, Relation, Ev } from './api'
 
 function App() {
   const [authed, setAuthed] = useState<boolean | null>(null)
   const [password, setPassword] = useState('')
-  const [view, setView] = useState<'concepts' | 'theories' | 'books' | 'projects' | 'decisions' | 'documents' | 'search' | 'all' | 'inbox' | 'calendar' | 'events'>('concepts')
+  const [view, setView] = useState<'concepts' | 'theories' | 'books' | 'projects' | 'decision' | 'risk' | 'constraint' | 'plans' | 'documents' | 'search' | 'all' | 'inbox' | 'calendar' | 'events'>('concepts')
   const [objects, setObjects] = useState<Obj[]>([])
   const [events, setEvents] = useState<Ev[]>([])
   const [input, setInput] = useState('')
@@ -43,7 +32,12 @@ function App() {
     setSelected(o)
     if (o.kind === 'book') setDetail(await api(`/api/books/${o.id}`))
     else if (o.kind === 'project') setDetail(await api(`/api/projects/${o.id}`))
-    else if (['decision','risk','constraint'].includes(o.kind)) setDetail(await api(`/api/timeline/${o.id}`))
+    else if (['decision','risk','constraint'].includes(o.kind)) {
+      const tl = await api(`/api/timeline/${o.id}`)
+      if (o.kind === 'constraint') tl.applicability = (await api(`/api/applicability?constraint=${o.id}`)).applicability
+      setDetail(tl)
+    }
+    else if (o.kind === 'reading_plan') setDetail(await api(`/api/plans/${o.id}`))
     else setDetail(null)
   }
   const detailCmd = async (path: string, body: any) => {
@@ -78,15 +72,12 @@ function App() {
   const [error, setError] = useState('')
 
   const load = async () => {
-    const kind = view === 'concepts' ? 'concept' : view === 'inbox' ? 'inbox' : view === 'books' ? 'book' : view === 'projects' ? 'project' : view === 'decisions' ? 'decision' : ''
+    const kind = view === 'concepts' ? 'concept' : view === 'inbox' ? 'inbox' : view === 'books' ? 'book' : view === 'projects' ? 'project' : ['decision','risk','constraint'].includes(view) ? view : view === 'plans' ? 'reading_plan' : ''
     if (view === 'events') setEvents(await api('/api/events'))
     else if (view === 'theories') setTheories(await api('/api/theories'))
     else if (view === 'documents') setDocs(await api('/api/documents'))
     else if (view === 'all') { setObjects(await api('/api/objects')); setSavedViews(await api('/api/views')) }
-    else if (view === 'decisions') {
-      const all = await Promise.all(['decision','risk','constraint'].map(k => api(`/api/objects?kind=${k}`)))
-      setObjects(all.flat().sort((a: any, b: any) => b.created_at.localeCompare(a.created_at)))
-    }
+
     else setObjects(await api(`/api/objects?kind=${kind}`))
   }
   useEffect(() => { api('/api/me').then(() => setAuthed(true)).catch(() => setAuthed(false)) }, [])
@@ -128,19 +119,21 @@ function App() {
       : view === 'theories' ? '/api/commands/create-theory'
       : view === 'books' ? '/api/commands/create-book'
       : view === 'projects' ? '/api/commands/create-project'
-      : view === 'decisions' ? '/api/commands/create-timeline-object' : '/api/commands/create-concept'
+      : ['decision','risk','constraint'].includes(view) ? '/api/commands/create-timeline-object'
+      : view === 'plans' ? '/api/commands/create-reading-plan' : '/api/commands/create-concept'
     const body = view === 'inbox' ? { command_id: cmdId(), text }
       : view === 'theories' ? { command_id: cmdId(), name: text, layer: 1 }
       : view === 'books' ? { command_id: cmdId(), title: text }
       : view === 'projects' ? { command_id: cmdId(), name: text }
-      : view === 'decisions' ? { command_id: cmdId(), kind: timelineKind, title: text }
+      : ['decision','risk','constraint'].includes(view) ? { command_id: cmdId(), kind: view, title: text }
+      : view === 'plans' ? { command_id: cmdId(), name: text }
       : { command_id: cmdId(), name: text }
     try { await api(path, { method: 'POST', body: JSON.stringify(body) }); setInput(''); await load() }
     catch (e: any) { setError(e.message) }
   }
 
   const nav = [
-    ['concepts', '🧠 认识 · 概念'], ['theories', '📚 理论体系'], ['books', '📖 阅读'], ['projects', '⚔️ 做事 · 项目'], ['decisions', '🧭 决策 · 风险 · 约束'], ['documents', '📝 文稿'], ['search', '🔍 搜索'], ['all', '🗂 全部对象'],
+    ['concepts', '🧠 认识 · 概念'], ['theories', '📚 理论体系'], ['books', '📖 阅读'], ['projects', '⚔️ 做事 · 项目'], ['decision', '🧭 决策库'], ['risk', '⚠️ 风险库'], ['constraint', '⛓ 约束库'], ['plans', '🗓 阅读计划'], ['documents', '📝 文稿'], ['search', '🔍 搜索'], ['all', '🗂 全部对象'],
     ['inbox', '📥 收集箱'], ['events', '🕘 时间线'],
   ] as const
   const openConcept = async (o: Obj) => {
@@ -183,22 +176,16 @@ function App() {
         {error && <p className="error">{error}</p>}
         {view !== 'events' && view !== 'calendar' && (
           <>
-          {view === 'decisions' && (
-            <div>
-              {[['decision','决策'],['risk','风险'],['constraint','约束']].map(([k, label]) => (
-                <button key={k} className="chip"
-                  style={timelineKind === k ? {background:'#37352f',color:'#fff'} : {}}
-                  onClick={() => setTimelineKind(k)}>{label}</button>
-              ))}
-            </div>
-          )}
           <div className="create">
             <input value={input} onChange={e => setInput(e.target.value)}
               placeholder={view === 'inbox' ? '提出一个问题，回车保存'
                 : view === 'theories' ? '输入理论名称，回车创建（默认第一层）'
                 : view === 'books' ? '输入书名，回车加入书架'
                 : view === 'projects' ? '输入项目名称，回车创建'
-                : view === 'decisions' ? '一句话建立，回车保存'
+                : view === 'decision' ? '一句话建立决策，回车保存'
+                : view === 'risk' ? '一句话建立风险，回车保存'
+                : view === 'constraint' ? '一句话建立约束，回车保存'
+                : view === 'plans' ? '输入阅读计划名称，回车创建'
                 : view === 'documents' ? '输入文稿标题，回车创建'
                 : view === 'search' ? '输入关键词，回车搜索'
                 : view === 'all' ? '输入视角名称，回车保存当前筛选'
@@ -278,7 +265,7 @@ function App() {
                     load()
                   }}>✓</button>
                 )}
-                <span>{view === 'inbox' ? '❓' : view === 'books' ? '📖' : view === 'projects' ? '⚔️' : view === 'decisions' ? '🧭' : '📄'}</span>
+                <span>{view === 'inbox' ? '❓' : view === 'books' ? '📖' : view === 'projects' ? '⚔️' : view === 'decision' ? '🧭' : view === 'risk' ? '⚠️' : view === 'constraint' ? '⛓' : view === 'plans' ? '🗓' : '📄'}</span>
                 <span className="row-title">{o.title}</span>
                 <span className="muted">{view === 'all' ? o.kind + ' · ' : ''}{new Date(o.created_at).toLocaleDateString('zh-CN')}</span>
               </div>
@@ -426,6 +413,50 @@ function App() {
                     await detailCmd('/api/commands/create-task', { project_id: selected.id, title: detailInput })
                     setDetailInput('')
                   }} />
+              </div>
+            )}
+            {selected.kind === 'reading_plan' && detail && (
+              <div>
+                <p className="muted">收录书籍（{detail.entries.length}）</p>
+                {detail.entries.map((e: any) => (
+                  <div key={e.book_id} className="row">
+                    <span>📖</span><span className="row-title">{e.title}</span>
+                    <span className="muted">{e.latest_status || '未开始'}</span>
+                  </div>
+                ))}
+                <input placeholder="输入已存在的书名，回车收录" onKeyDown={async e => {
+                  if (e.key !== 'Enter') return
+                  const v = (e.target as HTMLInputElement).value.trim(); if (!v) return
+                  const all = await api('/api/objects?kind=book')
+                  const book = all.find((o: any) => o.title === v)
+                  if (!book) { setError('找不到该书'); return }
+                  await detailCmd('/api/commands/add-plan-entry', { plan_id: selected.id, book_id: book.id })
+                }} />
+              </div>
+            )}
+            {selected.kind === 'constraint' && detail?.applicability && (
+              <div>
+                <p className="muted">适用对象</p>
+                {detail.applicability.map((a: any) => (
+                  <div key={a.id} className="row">
+                    <span className="row-title">{a.target_title}</span>
+                    <span className="muted">{a.valid_until ? '已结束适用' : '适用中'}</span>
+                    {!a.valid_until && (
+                      <button className="chip" onClick={() =>
+                        detailCmd('/api/commands/end-applicability',
+                          { constraint_id: selected.id, applies_to: a.applies_to })}>结束适用</button>
+                    )}
+                  </div>
+                ))}
+                <input placeholder="输入项目名，回车设为适用对象" onKeyDown={async e => {
+                  if (e.key !== 'Enter') return
+                  const v = (e.target as HTMLInputElement).value.trim(); if (!v) return
+                  const all = await api('/api/objects?kind=project')
+                  const proj = all.find((o: any) => o.title === v)
+                  if (!proj) { setError('找不到该项目'); return }
+                  await detailCmd('/api/commands/add-applicability',
+                    { constraint_id: selected.id, applies_to: proj.id })
+                }} />
               </div>
             )}
             {['decision','risk','constraint'].includes(selected.kind) && detail && (

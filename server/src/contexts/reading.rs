@@ -239,3 +239,31 @@ pub(crate) async fn get_book(State(s): State<AppState>, headers: HeaderMap,
     })).into_response()
 }
 
+
+pub(crate) async fn get_plan(State(s): State<AppState>, headers: HeaderMap,
+                             Path(id): Path<Uuid>) -> impl IntoResponse {
+    if !authed(&s, &headers) { return unauthorized().into_response(); }
+    let plan = sqlx::query("SELECT name, purpose FROM reading_plans WHERE object_id=$1")
+        .bind(id).fetch_optional(&s.pool).await.ok().flatten();
+    let Some(plan) = plan else {
+        return (StatusCode::NOT_FOUND,
+                Json(serde_json::json!({"error": "计划不存在"}))).into_response();
+    };
+    let entries = sqlx::query(
+        "SELECT e.book_id, b.title, e.purpose, e.sort_order, \
+         (SELECT status FROM readings r WHERE r.book_id = e.book_id \
+          ORDER BY r.started_at DESC LIMIT 1) AS latest_status \
+         FROM reading_plan_entries e JOIN books b ON b.object_id = e.book_id \
+         WHERE e.plan_id=$1 ORDER BY e.sort_order, b.title")
+        .bind(id).fetch_all(&s.pool).await.unwrap_or_default();
+    Json(serde_json::json!({
+        "id": id, "name": plan.get::<String, _>("name"),
+        "purpose": plan.get::<Option<String>, _>("purpose"),
+        "entries": entries.iter().map(|r| serde_json::json!({
+            "book_id": r.get::<Uuid, _>("book_id"),
+            "title": r.get::<String, _>("title"),
+            "purpose": r.get::<Option<String>, _>("purpose"),
+            "latest_status": r.get::<Option<String>, _>("latest_status"),
+        })).collect::<Vec<_>>(),
+    })).into_response()
+}
