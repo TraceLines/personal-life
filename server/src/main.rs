@@ -286,8 +286,22 @@ async fn main() {
         .and_then(|v| v.parse().ok()).unwrap_or(8787);
     let static_dir = std::env::var("STATIC_DIR").unwrap_or_else(|_| "web/dist".into());
 
-    let pool = PgPoolOptions::new().max_connections(5)
-        .connect(&db_url).await.expect("连接 PostgreSQL 失败");
+    // 首次 docker compose up 时 PostgreSQL 初始化需要几秒，app 先起会连不上；
+    // 重试等待而不是 panic，免得靠容器 restart 兜底、日志里一片报错。
+    let pool = {
+        let mut attempt = 0;
+        loop {
+            match PgPoolOptions::new().max_connections(5).connect(&db_url).await {
+                Ok(pool) => break pool,
+                Err(e) if attempt < 30 => {
+                    attempt += 1;
+                    eprintln!("等待 PostgreSQL 就绪（第 {attempt} 次重试）: {e}");
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                }
+                Err(e) => panic!("连接 PostgreSQL 失败: {e}"),
+            }
+        }
+    };
     for m in [include_str!("../../migrations/0001_init.sql"),
               include_str!("../../migrations/0002_knowledge.sql"),
               include_str!("../../migrations/0003_documents.sql"),
