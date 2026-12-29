@@ -19,6 +19,7 @@ pub(crate) async fn list_objects(State(s): State<AppState>, headers: HeaderMap,
                       Query(q): Query<HashMap<String, String>>) -> impl IntoResponse {
     if !authed(&s, &headers) { return unauthorized().into_response(); }
     let kind = q.get("kind").cloned().unwrap_or_default();
+    let show_archived = q.get("archived").map(|v| v == "1").unwrap_or(false);
     let rows = sqlx::query(
         "SELECT o.id, o.kind, COALESCE(c.name, t.name, b.title, rp.name, pr.name, pd.name, tl.title, i.text, '') AS title, o.created_at, \
          o.updated_at, o.revision, o.archived_at FROM objects o \
@@ -30,8 +31,9 @@ pub(crate) async fn list_objects(State(s): State<AppState>, headers: HeaderMap,
          LEFT JOIN projects pr ON pr.object_id = o.id \
          LEFT JOIN products pd ON pd.object_id = o.id \
          LEFT JOIN timeline_objects tl ON tl.object_id = o.id \
-         WHERE ($1 = '' OR o.kind = $1) ORDER BY o.created_at DESC LIMIT 500")
-        .bind(&kind).fetch_all(&s.pool).await.unwrap_or_default();
+         WHERE ($1 = '' OR o.kind = $1) AND ($2 OR o.archived_at IS NULL) \
+         ORDER BY o.created_at DESC LIMIT 500")
+        .bind(&kind).bind(show_archived).fetch_all(&s.pool).await.unwrap_or_default();
     let out: Vec<ObjectOut> = rows.iter().map(|r| ObjectOut {
         id: r.get("id"), kind: r.get("kind"), title: r.get("title"),
         created_at: r.get("created_at"), updated_at: r.get("updated_at"),
@@ -177,7 +179,9 @@ pub(crate) async fn list_events(State(s): State<AppState>, headers: HeaderMap) -
     Json(out).into_response()
 }
 
-pub(crate) async fn export(State(s): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+pub(crate) async fn export(State(s): State<AppState>, headers: HeaderMap,
+                           Query(q): Query<HashMap<String, String>>) -> impl IntoResponse {
+    let shareable_only = q.get("scope").map(|v| v == "shareable").unwrap_or(false);
     if !authed(&s, &headers) { return unauthorized().into_response(); }
     let mut tables = serde_json::Map::new();
     for table in ["objects", "concepts", "inbox_items", "events",
@@ -187,8 +191,11 @@ pub(crate) async fn export(State(s): State<AppState>, headers: HeaderMap) -> imp
                   "excerpts", "reading_reflections", "products", "projects",
                   "tasks", "timeline_objects", "timeline_entries",
                   "focus_sessions", "time_blocks", "saved_views"] {
+        let filter = if shareable_only && table == "objects" {
+            " WHERE policy_id = 'shareable'"
+        } else { "" };
         let q = format!(
-            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM {table} t");
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM {table} t{filter}");
         let raw: String = sqlx::query_scalar(&q)
             .fetch_one(&s.pool).await.unwrap_or_else(|_| "[]".into());
         tables.insert(table.to_string(),
@@ -203,3 +210,73 @@ pub(crate) async fn export(State(s): State<AppState>, headers: HeaderMap) -> imp
     }))).into_response()
 }
 
+
+// ---------- 权限标记（方案 a）与归档（Q15） ----------
+
+#[derive(Deserialize)]
+pub(crate) struct SetPolicyReq { command_id: String, object_id: Uuid, policy_id: String }
+
+/// policy_id 取值：private（仅本人，默认）/ shareable（可进入导出与搜索的共享范围）
+pub(crate) async fn set_policy(State(s): State<AppState>, headers: HeaderMap,
+                               Json(req): Json<SetPolicyReq>) -> impl IntoResponse {
+    if !authed(&s, &headers) { return unauthorized().into_response(); }
+    if !["private", "shareable"].contains(&req.policy_id.as_str()) {
+        return (StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": "policy_id 须为 private/shareable"})))
+            .into_response();
+    }
+    let payload = serde_json::json!({"op": "set_policy",
+        "object_id": req.object_id, "policy_id": req.policy_id});
+    let (oid, policy) = (req.object_id, req.policy_id.clone());
+    let result = run_command(&s, &req.command_id, &payload, |mut tx| async move {
+        sqlx::query("UPDATE objects SET policy_id=$1, revision=revision+1, updated_at=now() \
+                     WHERE id=$2")
+            .bind(&policy).bind(oid).execute(&mut *tx).await?;
+        Ok((tx, serde_json::json!({"id": oid, "policy_id": policy})))
+    }).await;
+    match result { Ok(v) => Json(v).into_response(), Err(e) => e.into_response() }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ArchiveReq { command_id: String, object_id: Uuid }
+
+/// 归档：可逆、非级联；目标有未结束 Focus 会话时拒绝（Q15）
+pub(crate) async fn archive_object(State(s): State<AppState>, headers: HeaderMap,
+                                   Json(req): Json<ArchiveReq>) -> impl IntoResponse {
+    if !authed(&s, &headers) { return unauthorized().into_response(); }
+    let payload = serde_json::json!({"op": "archive", "object_id": req.object_id});
+    let oid = req.object_id;
+    let result = run_command(&s, &req.command_id, &payload, |mut tx| async move {
+        let open: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM focus_sessions \
+             WHERE target_id=$1 AND status IN ('running','paused')")
+            .bind(oid).fetch_one(&mut *tx).await?;
+        if open > 0 {
+            return Err(sqlx::Error::RowNotFound);
+        }
+        sqlx::query("UPDATE objects SET archived_at=now(), revision=revision+1, \
+                     updated_at=now() WHERE id=$1 AND archived_at IS NULL")
+            .bind(oid).execute(&mut *tx).await?;
+        Ok((tx, serde_json::json!({"id": oid, "archived": true})))
+    }).await;
+    match result {
+        Ok(v) => Json(v).into_response(),
+        Err(_) => (StatusCode::CONFLICT,
+                   Json(serde_json::json!({"error": "该对象有未结束的专注会话，先结束再归档"})))
+            .into_response(),
+    }
+}
+
+pub(crate) async fn restore_object(State(s): State<AppState>, headers: HeaderMap,
+                                   Json(req): Json<ArchiveReq>) -> impl IntoResponse {
+    if !authed(&s, &headers) { return unauthorized().into_response(); }
+    let payload = serde_json::json!({"op": "restore", "object_id": req.object_id});
+    let oid = req.object_id;
+    let result = run_command(&s, &req.command_id, &payload, |mut tx| async move {
+        sqlx::query("UPDATE objects SET archived_at=NULL, revision=revision+1, \
+                     updated_at=now() WHERE id=$1")
+            .bind(oid).execute(&mut *tx).await?;
+        Ok((tx, serde_json::json!({"id": oid, "archived": false})))
+    }).await;
+    match result { Ok(v) => Json(v).into_response(), Err(e) => e.into_response() }
+}
