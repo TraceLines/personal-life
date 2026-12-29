@@ -18,7 +18,7 @@ const cmdId = () => crypto.randomUUID()
 function App() {
   const [authed, setAuthed] = useState<boolean | null>(null)
   const [password, setPassword] = useState('')
-  const [view, setView] = useState<'concepts' | 'theories' | 'books' | 'inbox' | 'events'>('concepts')
+  const [view, setView] = useState<'concepts' | 'theories' | 'books' | 'projects' | 'inbox' | 'events'>('concepts')
   const [objects, setObjects] = useState<Obj[]>([])
   const [events, setEvents] = useState<Ev[]>([])
   const [input, setInput] = useState('')
@@ -32,7 +32,7 @@ function App() {
   const [error, setError] = useState('')
 
   const load = async () => {
-    const kind = view === 'concepts' ? 'concept' : view === 'inbox' ? 'inbox' : view === 'books' ? 'book' : ''
+    const kind = view === 'concepts' ? 'concept' : view === 'inbox' ? 'inbox' : view === 'books' ? 'book' : view === 'projects' ? 'project' : ''
     if (view === 'events') setEvents(await api('/api/events'))
     else if (view === 'theories') setTheories(await api('/api/theories'))
     else setObjects(await api(`/api/objects?kind=${kind}`))
@@ -61,17 +61,19 @@ function App() {
     const text = input.trim(); if (!text) return
     const path = view === 'inbox' ? '/api/commands/create-inbox'
       : view === 'theories' ? '/api/commands/create-theory'
-      : view === 'books' ? '/api/commands/create-book' : '/api/commands/create-concept'
+      : view === 'books' ? '/api/commands/create-book'
+      : view === 'projects' ? '/api/commands/create-project' : '/api/commands/create-concept'
     const body = view === 'inbox' ? { command_id: cmdId(), text }
       : view === 'theories' ? { command_id: cmdId(), name: text, layer: 1 }
       : view === 'books' ? { command_id: cmdId(), title: text }
+      : view === 'projects' ? { command_id: cmdId(), name: text }
       : { command_id: cmdId(), name: text }
     try { await api(path, { method: 'POST', body: JSON.stringify(body) }); setInput(''); await load() }
     catch (e: any) { setError(e.message) }
   }
 
   const nav = [
-    ['concepts', '🧠 认识 · 概念'], ['theories', '📚 理论体系'], ['books', '📖 阅读'],
+    ['concepts', '🧠 认识 · 概念'], ['theories', '📚 理论体系'], ['books', '📖 阅读'], ['projects', '⚔️ 做事 · 项目'],
     ['inbox', '📥 收集箱'], ['events', '🕘 时间线'],
   ] as const
   const openConcept = async (o: Obj) => {
@@ -100,6 +102,7 @@ function App() {
               placeholder={view === 'inbox' ? '提出一个问题，回车保存'
                 : view === 'theories' ? '输入理论名称，回车创建（默认第一层）'
                 : view === 'books' ? '输入书名，回车加入书架'
+                : view === 'projects' ? '输入项目名称，回车创建'
                 : '输入概念名称，回车创建'}
               onKeyDown={e => e.key === 'Enter' && submit()} />
           </div>
@@ -137,7 +140,7 @@ function App() {
             {objects.map(o => (
               <div key={o.id} className="row clickable"
                    onClick={() => view === 'concepts' ? openConcept(o) : setSelected(o)}>
-                <span>{view === 'inbox' ? '❓' : view === 'books' ? '📖' : '📄'}</span>
+                <span>{view === 'inbox' ? '❓' : view === 'books' ? '📖' : view === 'projects' ? '⚔️' : '📄'}</span>
                 <span className="row-title">{o.title}</span>
                 <span className="muted">{new Date(o.created_at).toLocaleDateString('zh-CN')}</span>
               </div>

@@ -93,13 +93,16 @@ async fn list_objects(State(s): State<AppState>, headers: HeaderMap,
     if !authed(&s, &headers) { return unauthorized().into_response(); }
     let kind = q.get("kind").cloned().unwrap_or_default();
     let rows = sqlx::query(
-        "SELECT o.id, o.kind, COALESCE(c.name, t.name, b.title, rp.name, i.text, '') AS title, o.created_at, \
+        "SELECT o.id, o.kind, COALESCE(c.name, t.name, b.title, rp.name, pr.name, pd.name, tl.title, i.text, '') AS title, o.created_at, \
          o.updated_at, o.revision, o.archived_at FROM objects o \
          LEFT JOIN concepts c ON c.object_id = o.id \
          LEFT JOIN inbox_items i ON i.object_id = o.id \
          LEFT JOIN theories t ON t.object_id = o.id \
          LEFT JOIN books b ON b.object_id = o.id \
          LEFT JOIN reading_plans rp ON rp.object_id = o.id \
+         LEFT JOIN projects pr ON pr.object_id = o.id \
+         LEFT JOIN products pd ON pd.object_id = o.id \
+         LEFT JOIN timeline_objects tl ON tl.object_id = o.id \
          WHERE ($1 = '' OR o.kind = $1) ORDER BY o.created_at DESC LIMIT 500")
         .bind(&kind).fetch_all(&s.pool).await.unwrap_or_default();
     let out: Vec<ObjectOut> = rows.iter().map(|r| ObjectOut {
@@ -302,7 +305,8 @@ async fn main() {
     for m in [include_str!("../../migrations/0001_init.sql"),
               include_str!("../../migrations/0002_knowledge.sql"),
               include_str!("../../migrations/0003_documents.sql"),
-              include_str!("../../migrations/0004_reading.sql")] {
+              include_str!("../../migrations/0004_reading.sql"),
+              include_str!("../../migrations/0005_doing.sql")] {
         sqlx::raw_sql(m).execute(&pool).await.expect("迁移失败");
     }
 
@@ -343,6 +347,14 @@ async fn main() {
         .route("/api/commands/finish-reading", post(finish_reading))
         .route("/api/commands/add-excerpt", post(add_excerpt))
         .route("/api/commands/add-reflection", post(add_reflection))
+        .route("/api/projects/{id}", get(get_project))
+        .route("/api/commands/create-product", post(create_product))
+        .route("/api/commands/create-project", post(create_project))
+        .route("/api/commands/create-task", post(create_task))
+        .route("/api/commands/set-task-status", post(set_task_status))
+        .route("/api/timeline/{id}", get(get_timeline))
+        .route("/api/commands/create-timeline-object", post(create_timeline_object))
+        .route("/api/commands/append-timeline", post(append_timeline))
         .fallback_service(ServeDir::new(&static_dir)
             .fallback(ServeFile::new(index)))
         .with_state(state);
@@ -971,6 +983,203 @@ async fn get_book(State(s): State<AppState>, headers: HeaderMap,
             "id": r.get::<Uuid, _>("id"), "text": r.get::<String, _>("text"),
             "locator": r.get::<Option<String>, _>("locator"),
             "annotation": r.get::<Option<String>, _>("annotation"),
+        })).collect::<Vec<_>>(),
+    })).into_response()
+}
+
+// ---------- T10 项目与实践 ----------
+
+#[derive(Deserialize)]
+struct CreateNamedReq { command_id: String, name: String,
+                        product_id: Option<Uuid>, delivery_condition: Option<String> }
+
+async fn create_product(State(s): State<AppState>, headers: HeaderMap,
+                        Json(req): Json<CreateNamedReq>) -> impl IntoResponse {
+    if !authed(&s, &headers) { return unauthorized().into_response(); }
+    let name = req.name.trim().to_string();
+    let payload = serde_json::json!({"op": "create_product", "name": name});
+    let result = run_command(&s, &req.command_id, &payload, |mut tx| async move {
+        let id = Uuid::new_v4();
+        sqlx::query("INSERT INTO objects (id, kind) VALUES ($1, 'product')")
+            .bind(id).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO products (object_id, name) VALUES ($1,$2)")
+            .bind(id).bind(&name).execute(&mut *tx).await?;
+        Ok((tx, serde_json::json!({"id": id, "kind": "product", "title": name})))
+    }).await;
+    match result { Ok(v) => (StatusCode::CREATED, Json(v)).into_response(),
+                   Err(e) => e.into_response() }
+}
+
+async fn create_project(State(s): State<AppState>, headers: HeaderMap,
+                        Json(req): Json<CreateNamedReq>) -> impl IntoResponse {
+    if !authed(&s, &headers) { return unauthorized().into_response(); }
+    let name = req.name.trim().to_string();
+    let payload = serde_json::json!({"op": "create_project", "name": name,
+        "product_id": req.product_id});
+    let (product_id, cond) = (req.product_id, req.delivery_condition.clone());
+    let result = run_command(&s, &req.command_id, &payload, |mut tx| async move {
+        let id = Uuid::new_v4();
+        sqlx::query("INSERT INTO objects (id, kind) VALUES ($1, 'project')")
+            .bind(id).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO projects (object_id, name, product_id, delivery_condition) \
+                     VALUES ($1,$2,$3,$4)")
+            .bind(id).bind(&name).bind(product_id).bind(&cond)
+            .execute(&mut *tx).await?;
+        Ok((tx, serde_json::json!({"id": id, "kind": "project", "title": name})))
+    }).await;
+    match result { Ok(v) => (StatusCode::CREATED, Json(v)).into_response(),
+                   Err(e) => e.into_response() }
+}
+
+#[derive(Deserialize)]
+struct CreateTaskReq { command_id: String, project_id: Uuid, title: String }
+
+async fn create_task(State(s): State<AppState>, headers: HeaderMap,
+                     Json(req): Json<CreateTaskReq>) -> impl IntoResponse {
+    if !authed(&s, &headers) { return unauthorized().into_response(); }
+    let title = req.title.trim().to_string();
+    let payload = serde_json::json!({"op": "create_task",
+        "project_id": req.project_id, "title": title});
+    let project_id = req.project_id;
+    let result = run_command(&s, &req.command_id, &payload, |mut tx| async move {
+        let id = Uuid::new_v4();
+        sqlx::query("INSERT INTO tasks (id, project_id, title) VALUES ($1,$2,$3)")
+            .bind(id).bind(project_id).bind(&title).execute(&mut *tx).await?;
+        Ok((tx, serde_json::json!({"id": id, "title": title, "status": "todo"})))
+    }).await;
+    match result { Ok(v) => (StatusCode::CREATED, Json(v)).into_response(),
+                   Err(e) => e.into_response() }
+}
+
+#[derive(Deserialize)]
+struct SetTaskStatusReq { command_id: String, task_id: Uuid, status: String }
+
+async fn set_task_status(State(s): State<AppState>, headers: HeaderMap,
+                         Json(req): Json<SetTaskStatusReq>) -> impl IntoResponse {
+    if !authed(&s, &headers) { return unauthorized().into_response(); }
+    if !["todo", "doing", "done"].contains(&req.status.as_str()) {
+        return (StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": "状态须为 todo/doing/done"}))).into_response();
+    }
+    let payload = serde_json::json!({"op": "set_task_status",
+        "task_id": req.task_id, "status": req.status});
+    let (task_id, status) = (req.task_id, req.status.clone());
+    let result = run_command(&s, &req.command_id, &payload, |mut tx| async move {
+        sqlx::query("UPDATE tasks SET status=$1, \
+                     completed_at = CASE WHEN $1='done' THEN now() ELSE NULL END \
+                     WHERE id=$2")
+            .bind(&status).bind(task_id).execute(&mut *tx).await?;
+        Ok((tx, serde_json::json!({"id": task_id, "status": status})))
+    }).await;
+    match result { Ok(v) => Json(v).into_response(), Err(e) => e.into_response() }
+}
+
+/// 项目页：从已有记录恢复上下文（Q13），不保存额外快照
+async fn get_project(State(s): State<AppState>, headers: HeaderMap,
+                     Path(id): Path<Uuid>) -> impl IntoResponse {
+    if !authed(&s, &headers) { return unauthorized().into_response(); }
+    let proj = sqlx::query("SELECT name, product_id, delivery_condition, status \
+                            FROM projects WHERE object_id=$1")
+        .bind(id).fetch_optional(&s.pool).await.ok().flatten();
+    let Some(proj) = proj else {
+        return (StatusCode::NOT_FOUND,
+                Json(serde_json::json!({"error": "not found"}))).into_response();
+    };
+    let tasks = sqlx::query("SELECT id, title, status, completed_at FROM tasks \
+                             WHERE project_id=$1 ORDER BY sort_order, created_at")
+        .bind(id).fetch_all(&s.pool).await.unwrap_or_default();
+    Json(serde_json::json!({
+        "id": id, "name": proj.get::<String, _>("name"),
+        "product_id": proj.get::<Option<Uuid>, _>("product_id"),
+        "delivery_condition": proj.get::<Option<String>, _>("delivery_condition"),
+        "status": proj.get::<String, _>("status"),
+        "tasks": tasks.iter().map(|r| serde_json::json!({
+            "id": r.get::<Uuid, _>("id"), "title": r.get::<String, _>("title"),
+            "status": r.get::<String, _>("status"),
+            "completed_at": r.get::<Option<DateTime<Utc>>, _>("completed_at"),
+        })).collect::<Vec<_>>(),
+    })).into_response()
+}
+
+#[derive(Deserialize)]
+struct CreateTimelineReq { command_id: String, kind: String, title: String,
+                           first_entry: Option<String> }
+
+/// 决策 / 风险 / 约束：独立对象 + 文字时间轴，一句话建立
+async fn create_timeline_object(State(s): State<AppState>, headers: HeaderMap,
+                                Json(req): Json<CreateTimelineReq>) -> impl IntoResponse {
+    if !authed(&s, &headers) { return unauthorized().into_response(); }
+    if !["decision", "risk", "constraint"].contains(&req.kind.as_str()) {
+        return (StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": "kind 须为 decision/risk/constraint"})))
+            .into_response();
+    }
+    let title = req.title.trim().to_string();
+    let payload = serde_json::json!({"op": "create_timeline_object",
+        "kind": req.kind, "title": title});
+    let (kind, first) = (req.kind.clone(), req.first_entry.clone());
+    let result = run_command(&s, &req.command_id, &payload, |mut tx| async move {
+        let id = Uuid::new_v4();
+        sqlx::query("INSERT INTO objects (id, kind) VALUES ($1, $2)")
+            .bind(id).bind(&kind).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO timeline_objects (object_id, title) VALUES ($1,$2)")
+            .bind(id).bind(&title).execute(&mut *tx).await?;
+        let entry_text = first.unwrap_or_else(|| title.clone());
+        sqlx::query("INSERT INTO timeline_entries (id, owner_id, entry_kind, text) \
+                     VALUES ($1,$2,'created',$3)")
+            .bind(Uuid::new_v4()).bind(id).bind(entry_text)
+            .execute(&mut *tx).await?;
+        Ok((tx, serde_json::json!({"id": id, "kind": kind, "title": title})))
+    }).await;
+    match result { Ok(v) => (StatusCode::CREATED, Json(v)).into_response(),
+                   Err(e) => e.into_response() }
+}
+
+#[derive(Deserialize)]
+struct AppendTimelineReq { command_id: String, owner_id: Uuid,
+                           entry_kind: Option<String>, text: String }
+
+async fn append_timeline(State(s): State<AppState>, headers: HeaderMap,
+                         Json(req): Json<AppendTimelineReq>) -> impl IntoResponse {
+    if !authed(&s, &headers) { return unauthorized().into_response(); }
+    let text = req.text.trim().to_string();
+    let payload = serde_json::json!({"op": "append_timeline",
+        "owner_id": req.owner_id, "text_hash": fingerprint(&text)});
+    let (owner_id, kind) = (req.owner_id,
+        req.entry_kind.clone().unwrap_or_else(|| "note".into()));
+    let result = run_command(&s, &req.command_id, &payload, |mut tx| async move {
+        let id = Uuid::new_v4();
+        sqlx::query("INSERT INTO timeline_entries (id, owner_id, entry_kind, text) \
+                     VALUES ($1,$2,$3,$4)")
+            .bind(id).bind(owner_id).bind(&kind).bind(&text)
+            .execute(&mut *tx).await?;
+        Ok((tx, serde_json::json!({"id": id})))
+    }).await;
+    match result { Ok(v) => (StatusCode::CREATED, Json(v)).into_response(),
+                   Err(e) => e.into_response() }
+}
+
+async fn get_timeline(State(s): State<AppState>, headers: HeaderMap,
+                      Path(id): Path<Uuid>) -> impl IntoResponse {
+    if !authed(&s, &headers) { return unauthorized().into_response(); }
+    let obj = sqlx::query("SELECT o.kind, t.title FROM objects o \
+                           JOIN timeline_objects t ON t.object_id = o.id WHERE o.id=$1")
+        .bind(id).fetch_optional(&s.pool).await.ok().flatten();
+    let Some(obj) = obj else {
+        return (StatusCode::NOT_FOUND,
+                Json(serde_json::json!({"error": "not found"}))).into_response();
+    };
+    let entries = sqlx::query("SELECT id, entry_kind, text, occurred_at \
+                               FROM timeline_entries WHERE owner_id=$1 ORDER BY seq")
+        .bind(id).fetch_all(&s.pool).await.unwrap_or_default();
+    Json(serde_json::json!({
+        "id": id, "kind": obj.get::<String, _>("kind"),
+        "title": obj.get::<String, _>("title"),
+        "entries": entries.iter().map(|r| serde_json::json!({
+            "id": r.get::<Uuid, _>("id"),
+            "entry_kind": r.get::<String, _>("entry_kind"),
+            "text": r.get::<String, _>("text"),
+            "occurred_at": r.get::<DateTime<Utc>, _>("occurred_at"),
         })).collect::<Vec<_>>(),
     })).into_response()
 }
