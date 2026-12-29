@@ -41,7 +41,8 @@ async fn main() {
               include_str!("../../migrations/0004_reading.sql"),
               include_str!("../../migrations/0005_doing.sql"),
               include_str!("../../migrations/0006_focus.sql"),
-              include_str!("../../migrations/0007_views.sql")] {
+              include_str!("../../migrations/0007_views.sql"),
+              include_str!("../../migrations/0008_references.sql")] {
         sqlx::raw_sql(m).execute(&pool).await.expect("迁移失败");
     }
 

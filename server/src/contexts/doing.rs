@@ -201,3 +201,34 @@ pub(crate) async fn get_timeline(State(s): State<AppState>, headers: HeaderMap,
     })).into_response()
 }
 
+
+// ---------- 对象提升（A40）：任务 -> 子项目，保留来源 ----------
+
+#[derive(Deserialize)]
+pub(crate) struct PromoteTaskReq { command_id: String, task_id: Uuid }
+
+pub(crate) async fn promote_task(State(s): State<AppState>, headers: HeaderMap,
+                                 Json(req): Json<PromoteTaskReq>) -> impl IntoResponse {
+    if !authed(&s, &headers) { return unauthorized().into_response(); }
+    let payload = serde_json::json!({"op": "promote_task", "task_id": req.task_id});
+    let task_id = req.task_id;
+    let result = run_command(&s, &req.command_id, &payload, |mut tx| async move {
+        let (title, parent): (String, Uuid) = sqlx::query_as(
+            "SELECT title, project_id FROM tasks WHERE id=$1")
+            .bind(task_id).fetch_one(&mut *tx).await?;
+        let id = Uuid::new_v4();
+        sqlx::query("INSERT INTO objects (id, kind) VALUES ($1, 'project')")
+            .bind(id).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO projects (object_id, name, parent_project_id) \
+                     VALUES ($1,$2,$3)")
+            .bind(id).bind(&title).bind(parent).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO promotions (id, source_kind, source_id, target_object_id) \
+                     VALUES ($1,'task',$2,$3)")
+            .bind(Uuid::new_v4()).bind(task_id).bind(id)
+            .execute(&mut *tx).await?;
+        // 原任务保留、不自动完成、历史 Focus 不迁移
+        Ok((tx, serde_json::json!({"project_id": id, "source_task_id": task_id})))
+    }).await;
+    match result { Ok(v) => (StatusCode::CREATED, Json(v)).into_response(),
+                   Err(e) => e.into_response() }
+}

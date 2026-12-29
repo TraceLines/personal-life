@@ -119,3 +119,59 @@ pub(crate) async fn status_page(State(s): State<AppState>, headers: HeaderMap) -
         "server_now": Utc::now(),
     })).into_response()
 }
+
+// ---------- 视角执行（A08） ----------
+
+/// 执行保存视角：按 filter.kind / filter.archived 查询，视角不复制数据
+pub(crate) async fn run_view(State(s): State<AppState>, headers: HeaderMap,
+                             Path(id): Path<Uuid>) -> impl IntoResponse {
+    if !authed(&s, &headers) { return unauthorized().into_response(); }
+    let view = sqlx::query("SELECT name, filter FROM saved_views WHERE id=$1")
+        .bind(id).fetch_optional(&s.pool).await.ok().flatten();
+    let Some(view) = view else {
+        return (StatusCode::NOT_FOUND,
+                Json(serde_json::json!({"error": "视角不存在"}))).into_response();
+    };
+    let filter: serde_json::Value = view.get("filter");
+    let kind = filter.get("kind").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let show_archived = filter.get("archived").and_then(|v| v.as_bool()).unwrap_or(false);
+    let rows = sqlx::query(
+        "SELECT o.id, o.kind, COALESCE(c.name, t.name, b.title, rp.name, pr.name, pd.name, tl.title, i.text, '') AS title \
+         FROM objects o \
+         LEFT JOIN concepts c ON c.object_id = o.id \
+         LEFT JOIN inbox_items i ON i.object_id = o.id \
+         LEFT JOIN theories t ON t.object_id = o.id \
+         LEFT JOIN books b ON b.object_id = o.id \
+         LEFT JOIN reading_plans rp ON rp.object_id = o.id \
+         LEFT JOIN projects pr ON pr.object_id = o.id \
+         LEFT JOIN products pd ON pd.object_id = o.id \
+         LEFT JOIN timeline_objects tl ON tl.object_id = o.id \
+         WHERE ($1 = '' OR o.kind = $1) AND ($2 OR o.archived_at IS NULL) \
+         ORDER BY o.created_at DESC LIMIT 500")
+        .bind(&kind).bind(show_archived)
+        .fetch_all(&s.pool).await.unwrap_or_default();
+    Json(serde_json::json!({
+        "view_id": id, "name": view.get::<String, _>("name"),
+        "items": rows.iter().map(|r| serde_json::json!({
+            "id": r.get::<Uuid, _>("id"), "kind": r.get::<String, _>("kind"),
+            "title": r.get::<String, _>("title"),
+        })).collect::<Vec<_>>(),
+    })).into_response()
+}
+
+#[derive(Deserialize)]
+pub(crate) struct DeleteViewReq { command_id: String, view_id: Uuid }
+
+/// 删除视角不删对象
+pub(crate) async fn delete_view(State(s): State<AppState>, headers: HeaderMap,
+                                Json(req): Json<DeleteViewReq>) -> impl IntoResponse {
+    if !authed(&s, &headers) { return unauthorized().into_response(); }
+    let payload = serde_json::json!({"op": "delete_view", "view_id": req.view_id});
+    let vid = req.view_id;
+    let result = run_command(&s, &req.command_id, &payload, |mut tx| async move {
+        sqlx::query("DELETE FROM saved_views WHERE id=$1")
+            .bind(vid).execute(&mut *tx).await?;
+        Ok((tx, serde_json::json!({"deleted": vid})))
+    }).await;
+    match result { Ok(v) => Json(v).into_response(), Err(e) => e.into_response() }
+}

@@ -190,7 +190,8 @@ pub(crate) async fn export(State(s): State<AppState>, headers: HeaderMap,
                   "books", "reading_plans", "reading_plan_entries", "readings",
                   "excerpts", "reading_reflections", "products", "projects",
                   "tasks", "timeline_objects", "timeline_entries",
-                  "focus_sessions", "time_blocks", "saved_views"] {
+                  "focus_sessions", "time_blocks", "saved_views",
+                  "precise_references", "promotions"] {
         let filter = if shareable_only && table == "objects" {
             " WHERE policy_id = 'shareable'"
         } else { "" };
@@ -279,4 +280,75 @@ pub(crate) async fn restore_object(State(s): State<AppState>, headers: HeaderMap
         Ok((tx, serde_json::json!({"id": oid, "archived": false})))
     }).await;
     match result { Ok(v) => Json(v).into_response(), Err(e) => e.into_response() }
+}
+
+// ---------- 精确引用（A37/A39） ----------
+
+#[derive(Deserialize)]
+pub(crate) struct CreateReferenceReq {
+    command_id: String, from_object_id: Uuid,
+    target_kind: String, target_id: Uuid, note: Option<String>,
+}
+
+/// 精确引用从属条目：校验目标存在且所属匹配，伪造所属拒绝
+pub(crate) async fn create_reference(State(s): State<AppState>, headers: HeaderMap,
+                                     Json(req): Json<CreateReferenceReq>) -> impl IntoResponse {
+    if !authed(&s, &headers) { return unauthorized().into_response(); }
+    let payload = serde_json::json!({"op": "create_reference",
+        "from": req.from_object_id, "target_kind": req.target_kind,
+        "target_id": req.target_id});
+    let (from, kind, target, note) =
+        (req.from_object_id, req.target_kind.clone(), req.target_id, req.note.clone());
+    let result = run_command(&s, &req.command_id, &payload, |mut tx| async move {
+        // 解析目标所属，目标不存在则 RowNotFound
+        let owner: Uuid = match kind.as_str() {
+            "reading" => sqlx::query_scalar(
+                "SELECT book_id FROM readings WHERE id=$1")
+                .bind(target).fetch_one(&mut *tx).await?,
+            "excerpt" => sqlx::query_scalar(
+                "SELECT book_id FROM excerpts WHERE id=$1")
+                .bind(target).fetch_one(&mut *tx).await?,
+            "decision_entry" | "risk_entry" | "constraint_entry" => {
+                let expect = kind.trim_end_matches("_entry");
+                sqlx::query_scalar(
+                    "SELECT te.owner_id FROM timeline_entries te \
+                     JOIN objects o ON o.id = te.owner_id \
+                     WHERE te.id=$1 AND o.kind=$2")
+                    .bind(target).bind(expect).fetch_one(&mut *tx).await?
+            }
+            _ => return Err(sqlx::Error::RowNotFound),
+        };
+        let id = Uuid::new_v4();
+        sqlx::query("INSERT INTO precise_references \
+                     (id, from_object_id, target_kind, target_id, owner_id, note) \
+                     VALUES ($1,$2,$3,$4,$5,$6) \
+                     ON CONFLICT (from_object_id, target_kind, target_id) DO NOTHING")
+            .bind(id).bind(from).bind(&kind).bind(target).bind(owner).bind(&note)
+            .execute(&mut *tx).await?;
+        Ok((tx, serde_json::json!({"id": id, "owner_id": owner})))
+    }).await;
+    match result {
+        Ok(v) => (StatusCode::CREATED, Json(v)).into_response(),
+        Err(_) => (StatusCode::UNPROCESSABLE_ENTITY,
+                   Json(serde_json::json!({"error": "引用目标不存在或种类不匹配"})))
+            .into_response(),
+    }
+}
+
+pub(crate) async fn list_references(State(s): State<AppState>, headers: HeaderMap,
+                                    Query(q): Query<HashMap<String, String>>)
+    -> impl IntoResponse {
+    if !authed(&s, &headers) { return unauthorized().into_response(); }
+    let from = q.get("from").cloned().unwrap_or_default();
+    let rows = sqlx::query(
+        "SELECT id, target_kind, target_id, owner_id, note FROM precise_references \
+         WHERE ($1 = '' OR from_object_id::text = $1) ORDER BY created_at")
+        .bind(&from).fetch_all(&s.pool).await.unwrap_or_default();
+    Json(serde_json::json!({"references": rows.iter().map(|r| serde_json::json!({
+        "id": r.get::<Uuid, _>("id"),
+        "target_kind": r.get::<String, _>("target_kind"),
+        "target_id": r.get::<Uuid, _>("target_id"),
+        "owner_id": r.get::<Uuid, _>("owner_id"),
+        "note": r.get::<Option<String>, _>("note"),
+    })).collect::<Vec<_>>()})).into_response()
 }
