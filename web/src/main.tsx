@@ -3,6 +3,9 @@ import { createRoot } from 'react-dom/client'
 import './style.css'
 
 type Obj = { id: string; kind: string; title: string; created_at: string }
+type Theory = { id: string; name: string; layer: number }
+type OutlineEntry = { id: string; concept_id: string | null; group_name: string | null; concept_name: string | null }
+type Relation = { id: string; type_key: string; from_id: string; to_id: string; from_title: string; to_title: string }
 type Ev = { id: string; action: string; title: string; occurred_at: string; subject_id: string }
 
 const api = async (path: string, init?: RequestInit) => {
@@ -15,16 +18,23 @@ const cmdId = () => crypto.randomUUID()
 function App() {
   const [authed, setAuthed] = useState<boolean | null>(null)
   const [password, setPassword] = useState('')
-  const [view, setView] = useState<'concepts' | 'inbox' | 'events'>('concepts')
+  const [view, setView] = useState<'concepts' | 'theories' | 'inbox' | 'events'>('concepts')
   const [objects, setObjects] = useState<Obj[]>([])
   const [events, setEvents] = useState<Ev[]>([])
   const [input, setInput] = useState('')
   const [selected, setSelected] = useState<Obj | null>(null)
+  const [theories, setTheories] = useState<Theory[]>([])
+  const [outline, setOutline] = useState<OutlineEntry[]>([])
+  const [comments, setComments] = useState<any[]>([])
+  const [mastery, setMastery] = useState<any>(null)
+  const [relations, setRelations] = useState<Relation[]>([])
+  const [commentInput, setCommentInput] = useState('')
   const [error, setError] = useState('')
 
   const load = async () => {
     const kind = view === 'concepts' ? 'concept' : view === 'inbox' ? 'inbox' : ''
     if (view === 'events') setEvents(await api('/api/events'))
+    else if (view === 'theories') setTheories(await api('/api/theories'))
     else setObjects(await api(`/api/objects?kind=${kind}`))
   }
   useEffect(() => { api('/api/me').then(() => setAuthed(true)).catch(() => setAuthed(false)) }, [])
@@ -49,16 +59,25 @@ function App() {
 
   const submit = async () => {
     const text = input.trim(); if (!text) return
-    const path = view === 'inbox' ? '/api/commands/create-inbox' : '/api/commands/create-concept'
-    const body = view === 'inbox'
-      ? { command_id: cmdId(), text } : { command_id: cmdId(), name: text }
+    const path = view === 'inbox' ? '/api/commands/create-inbox'
+      : view === 'theories' ? '/api/commands/create-theory' : '/api/commands/create-concept'
+    const body = view === 'inbox' ? { command_id: cmdId(), text }
+      : view === 'theories' ? { command_id: cmdId(), name: text, layer: 1 }
+      : { command_id: cmdId(), name: text }
     try { await api(path, { method: 'POST', body: JSON.stringify(body) }); setInput(''); await load() }
     catch (e: any) { setError(e.message) }
   }
 
   const nav = [
-    ['concepts', '🧠 认识 · 概念'], ['inbox', '📥 收集箱'], ['events', '🕘 时间线'],
+    ['concepts', '🧠 认识 · 概念'], ['theories', '📚 理论体系'],
+    ['inbox', '📥 收集箱'], ['events', '🕘 时间线'],
   ] as const
+  const openConcept = async (o: Obj) => {
+    setSelected(o)
+    const d = await api(`/api/concepts/${o.id}/comments`)
+    setComments(d.comments); setMastery(d.mastery)
+    setRelations(await api(`/api/relations?object=${o.id}`))
+  }
 
   return (
     <div className="layout">
@@ -76,7 +95,9 @@ function App() {
         {view !== 'events' && (
           <div className="create">
             <input value={input} onChange={e => setInput(e.target.value)}
-              placeholder={view === 'inbox' ? '提出一个问题，回车保存' : '输入概念名称，回车创建'}
+              placeholder={view === 'inbox' ? '提出一个问题，回车保存'
+                : view === 'theories' ? '输入理论名称，回车创建（默认第一层）'
+                : '输入概念名称，回车创建'}
               onKeyDown={e => e.key === 'Enter' && submit()} />
           </div>
         )}
@@ -91,10 +112,28 @@ function App() {
             ))}
             {events.length === 0 && <p className="muted empty">还没有痕迹。创建第一个概念，事件会自动出现在这里。</p>}
           </div>
+        ) : view === 'theories' ? (
+          <div className="list">
+            {[1, 2, 3].map(layer => (
+              <div key={layer}>
+                <p className="muted">第{['一', '二', '三'][layer - 1]}层</p>
+                {theories.filter(t => t.layer === layer).map(t => (
+                  <div key={t.id} className="row clickable" onClick={async () => {
+                    setSelected({ id: t.id, kind: 'theory', title: t.name, created_at: '' })
+                    setOutline(await api(`/api/theories/${t.id}/outline`))
+                  }}>
+                    <span>📚</span><span className="row-title">{t.name}</span>
+                  </div>
+                ))}
+              </div>
+            ))}
+            {theories.length === 0 && <p className="muted empty">还没有理论，从上面输入框开始，比如「逻辑学」。</p>}
+          </div>
         ) : (
           <div className="list">
             {objects.map(o => (
-              <div key={o.id} className="row clickable" onClick={() => setSelected(o)}>
+              <div key={o.id} className="row clickable"
+                   onClick={() => view === 'concepts' ? openConcept(o) : setSelected(o)}>
                 <span>{view === 'inbox' ? '❓' : '📄'}</span>
                 <span className="row-title">{o.title}</span>
                 <span className="muted">{new Date(o.created_at).toLocaleDateString('zh-CN')}</span>
@@ -108,7 +147,51 @@ function App() {
             <h2>{selected.title}</h2>
             <p className="muted">ID：{selected.id}</p>
             <p className="muted">创建于 {new Date(selected.created_at).toLocaleString('zh-CN')}</p>
-            <p className="muted">正文、关系与视角将在后续工作包中长出来。</p>
+            {selected.kind === 'theory' && (
+              <div>
+                <p className="muted">大纲（{outline.length} 项）</p>
+                {outline.map(e => (
+                  <div key={e.id} className="row">
+                    <span>{e.group_name ? '▸' : '📄'}</span>
+                    <span className="row-title">{e.group_name || e.concept_name}</span>
+                  </div>
+                ))}
+                {outline.length === 0 && <p className="muted">大纲为空。在概念页建立关系后，可在此组织。</p>}
+              </div>
+            )}
+            {selected.kind === 'concept' && (
+              <div>
+                <p className="muted">掌握程度：{mastery ? `${mastery.level} / 5` : '未评价'}
+                  {[0,1,2,3,4,5].map(l => (
+                    <button key={l} className="chip" onClick={async () => {
+                      await api('/api/commands/set-mastery', { method: 'POST',
+                        body: JSON.stringify({ command_id: cmdId(), concept_id: selected.id, level: l }) })
+                      openConcept(selected)
+                    }}>{l}</button>
+                  ))}
+                </p>
+                <p className="muted">关系（{relations.length}）</p>
+                {relations.map(r => (
+                  <div key={r.id} className="row">
+                    <span className="row-title">{r.from_title} —{r.type_key}→ {r.to_title}</span>
+                  </div>
+                ))}
+                <p className="muted">我的理解（私人）</p>
+                {comments.map(c => (
+                  <div key={c.id} className="comment">{c.text}
+                    <span className="muted"> {new Date(c.created_at).toLocaleDateString('zh-CN')}</span>
+                  </div>
+                ))}
+                <input value={commentInput} onChange={e => setCommentInput(e.target.value)}
+                  placeholder="写下此刻的理解，回车保存"
+                  onKeyDown={async e => {
+                    if (e.key !== 'Enter' || !commentInput.trim()) return
+                    await api('/api/commands/add-comment', { method: 'POST',
+                      body: JSON.stringify({ command_id: cmdId(), concept_id: selected.id, text: commentInput }) })
+                    setCommentInput(''); openConcept(selected)
+                  }} />
+              </div>
+            )}
           </section>
         )}
       </main>

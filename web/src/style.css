@@ -35,3 +35,6 @@ main { flex: 1; max-width: 760px; margin: 0 auto; padding: 48px 32px; width: 100
   aside { width: 64px; } .brand { display: none; }
   main { padding: 24px 16px; }
 }
+.chip { background: #efefed; color: #37352f; padding: 2px 8px; margin-left: 4px; font-size: 13px; }
+.chip:hover { background: #e3e2e0; }
+.comment { padding: 8px 10px; background: #f7f7f5; border-radius: 6px; margin: 6px 0; font-size: 15px; }
