@@ -131,3 +131,57 @@ pub(crate) async fn search(State(s): State<AppState>, headers: HeaderMap,
     Json(out).into_response()
 }
 
+
+#[derive(Deserialize)]
+pub(crate) struct UpdateDocumentReq {
+    command_id: String, document_id: Uuid, content: String,
+    base_fingerprint: Option<String>,
+}
+
+/// 更新文稿正文：保留 frontmatter；外部已修改（指纹不一致）时拒绝，避免覆盖
+pub(crate) async fn update_document(State(s): State<AppState>, headers: HeaderMap,
+                                    Json(req): Json<UpdateDocumentReq>) -> impl IntoResponse {
+    if !authed(&s, &headers) { return unauthorized().into_response(); }
+    let row = sqlx::query("SELECT locator, fingerprint FROM documents WHERE id=$1")
+        .bind(req.document_id).fetch_optional(&s.pool).await.ok().flatten();
+    let Some(row) = row else {
+        return (StatusCode::NOT_FOUND,
+                Json(serde_json::json!({"error": "文稿不存在"}))).into_response();
+    };
+    let locator: String = row.get("locator");
+    if locator.contains('/') || locator.contains('\\') || locator.contains("..") {
+        return (StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": "定位非法"}))).into_response();
+    }
+    let path = format!("{}/{locator}", s.docs_dir);
+    let current = std::fs::read_to_string(&path).unwrap_or_default();
+    if let Some(base) = &req.base_fingerprint {
+        if fingerprint(&current) != *base {
+            return (StatusCode::CONFLICT,
+                    Json(serde_json::json!({"error": "文稿已被外部修改，请先刷新再编辑"})))
+                .into_response();
+        }
+    }
+    // 保留 frontmatter，替换正文
+    let front = if current.starts_with("---") {
+        current.splitn(3, "---").nth(1)
+            .map(|fm| format!("---{fm}---\n\n")).unwrap_or_default()
+    } else { String::new() };
+    let body = format!("{front}{}", req.content);
+    let tmp = format!("{}/.{locator}.tmp", s.docs_dir);
+    if std::fs::write(&tmp, &body).is_err() || std::fs::rename(&tmp, &path).is_err() {
+        return (StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": "文件写入失败"}))).into_response();
+    }
+    let fp = fingerprint(&body);
+    let payload = serde_json::json!({"op": "update_document",
+        "document_id": req.document_id, "content_hash": fp});
+    let doc_id = req.document_id;
+    let result = run_command(&s, &req.command_id, &payload, |mut tx| async move {
+        sqlx::query("UPDATE documents SET fingerprint=$1, updated_at=now(), \
+                     availability='available' WHERE id=$2")
+            .bind(&fp).bind(doc_id).execute(&mut *tx).await?;
+        Ok((tx, serde_json::json!({"id": doc_id, "fingerprint": fp})))
+    }).await;
+    match result { Ok(v) => Json(v).into_response(), Err(e) => e.into_response() }
+}

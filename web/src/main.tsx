@@ -18,7 +18,7 @@ const cmdId = () => crypto.randomUUID()
 function App() {
   const [authed, setAuthed] = useState<boolean | null>(null)
   const [password, setPassword] = useState('')
-  const [view, setView] = useState<'concepts' | 'theories' | 'books' | 'projects' | 'decisions' | 'inbox' | 'calendar' | 'events'>('concepts')
+  const [view, setView] = useState<'concepts' | 'theories' | 'books' | 'projects' | 'decisions' | 'documents' | 'search' | 'inbox' | 'calendar' | 'events'>('concepts')
   const [objects, setObjects] = useState<Obj[]>([])
   const [events, setEvents] = useState<Ev[]>([])
   const [input, setInput] = useState('')
@@ -33,6 +33,10 @@ function App() {
   const [cal, setCal] = useState<any>(null)
   const [detail, setDetail] = useState<any>(null)
   const [stats, setStats] = useState<any>(null)
+  const [timelineKind, setTimelineKind] = useState('decision')
+  const [docs, setDocs] = useState<any[]>([])
+  const [docContent, setDocContent] = useState('')
+  const [searchResults, setSearchResults] = useState<any>(null)
   const [detailInput, setDetailInput] = useState('')
   const openDetail = async (o: Obj) => {
     setSelected(o)
@@ -76,6 +80,11 @@ function App() {
     const kind = view === 'concepts' ? 'concept' : view === 'inbox' ? 'inbox' : view === 'books' ? 'book' : view === 'projects' ? 'project' : view === 'decisions' ? 'decision' : ''
     if (view === 'events') setEvents(await api('/api/events'))
     else if (view === 'theories') setTheories(await api('/api/theories'))
+    else if (view === 'documents') setDocs(await api('/api/documents'))
+    else if (view === 'decisions') {
+      const all = await Promise.all(['decision','risk','constraint'].map(k => api(`/api/objects?kind=${k}`)))
+      setObjects(all.flat().sort((a: any, b: any) => b.created_at.localeCompare(a.created_at)))
+    }
     else setObjects(await api(`/api/objects?kind=${kind}`))
   }
   useEffect(() => { api('/api/me').then(() => setAuthed(true)).catch(() => setAuthed(false)) }, [])
@@ -100,6 +109,14 @@ function App() {
 
   const submit = async () => {
     const text = input.trim(); if (!text) return
+    if (view === 'search') {
+      setSearchResults(await api(`/api/search?q=${encodeURIComponent(text)}`)); return
+    }
+    if (view === 'documents') {
+      await api('/api/commands/create-document', { method: 'POST',
+        body: JSON.stringify({ command_id: cmdId(), title: text, content: '' }) })
+      setInput(''); await load(); return
+    }
     const path = view === 'inbox' ? '/api/commands/create-inbox'
       : view === 'theories' ? '/api/commands/create-theory'
       : view === 'books' ? '/api/commands/create-book'
@@ -109,14 +126,14 @@ function App() {
       : view === 'theories' ? { command_id: cmdId(), name: text, layer: 1 }
       : view === 'books' ? { command_id: cmdId(), title: text }
       : view === 'projects' ? { command_id: cmdId(), name: text }
-      : view === 'decisions' ? { command_id: cmdId(), kind: 'decision', title: text }
+      : view === 'decisions' ? { command_id: cmdId(), kind: timelineKind, title: text }
       : { command_id: cmdId(), name: text }
     try { await api(path, { method: 'POST', body: JSON.stringify(body) }); setInput(''); await load() }
     catch (e: any) { setError(e.message) }
   }
 
   const nav = [
-    ['concepts', '🧠 认识 · 概念'], ['theories', '📚 理论体系'], ['books', '📖 阅读'], ['projects', '⚔️ 做事 · 项目'], ['decisions', '🧭 决策 · 风险 · 约束'],
+    ['concepts', '🧠 认识 · 概念'], ['theories', '📚 理论体系'], ['books', '📖 阅读'], ['projects', '⚔️ 做事 · 项目'], ['decisions', '🧭 决策 · 风险 · 约束'], ['documents', '📝 文稿'], ['search', '🔍 搜索'],
     ['inbox', '📥 收集箱'], ['events', '🕘 时间线'],
   ] as const
   const openConcept = async (o: Obj) => {
@@ -157,17 +174,30 @@ function App() {
       </aside>
       <main>
         {error && <p className="error">{error}</p>}
-        {view !== 'events' && (
+        {view !== 'events' && view !== 'calendar' && (
+          <>
+          {view === 'decisions' && (
+            <div>
+              {[['decision','决策'],['risk','风险'],['constraint','约束']].map(([k, label]) => (
+                <button key={k} className="chip"
+                  style={timelineKind === k ? {background:'#37352f',color:'#fff'} : {}}
+                  onClick={() => setTimelineKind(k)}>{label}</button>
+              ))}
+            </div>
+          )}
           <div className="create">
             <input value={input} onChange={e => setInput(e.target.value)}
               placeholder={view === 'inbox' ? '提出一个问题，回车保存'
                 : view === 'theories' ? '输入理论名称，回车创建（默认第一层）'
                 : view === 'books' ? '输入书名，回车加入书架'
                 : view === 'projects' ? '输入项目名称，回车创建'
-                : view === 'decisions' ? '一句话建立决策，回车保存'
+                : view === 'decisions' ? '一句话建立，回车保存'
+                : view === 'documents' ? '输入文稿标题，回车创建'
+                : view === 'search' ? '输入关键词，回车搜索'
                 : '输入概念名称，回车创建'}
               onKeyDown={e => e.key === 'Enter' && submit()} />
           </div>
+          </>
         )}
         {view === 'events' ? (
           <div className="list">
@@ -196,6 +226,30 @@ function App() {
               </div>
             ))}
             {theories.length === 0 && <p className="muted empty">还没有理论，从上面输入框开始，比如「逻辑学」。</p>}
+          </div>
+        ) : view === 'documents' ? (
+          <div className="list">
+            {docs.map(d => (
+              <div key={d.id} className="row clickable" onClick={async () => {
+                const doc = await api(`/api/documents/${d.id}`)
+                setSelected({ id: d.id, kind: 'document', title: d.locator, created_at: d.updated_at })
+                setDetail(doc); setDocContent(doc.content || '')
+              }}>
+                <span>📝</span><span className="row-title">{d.locator}</span>
+                <span className="muted">{d.availability}</span>
+              </div>
+            ))}
+            {docs.length === 0 && <p className="muted empty">还没有文稿，从上面输入框创建。</p>}
+          </div>
+        ) : view === 'search' ? (
+          <div className="list">
+            {Array.isArray(searchResults) && searchResults.map((o: any) => (
+              <div key={o.id} className="row"><span>{o.kind === 'document' ? '📝' : '📄'}</span>
+                <span className="row-title">{o.title}</span><span className="muted">{o.kind}</span></div>
+            ))}
+            {Array.isArray(searchResults) && searchResults.length === 0 &&
+              <p className="muted empty">没有找到。</p>}
+            {!searchResults && <p className="muted empty">搜索概念、理论、问题与文稿正文。</p>}
           </div>
         ) : (
           <div className="list">
@@ -338,6 +392,20 @@ function App() {
                     await detailCmd('/api/commands/append-timeline', { owner_id: selected.id, text: detailInput })
                     setDetailInput('')
                   }} />
+              </div>
+            )}
+            {selected.kind === 'document' && detail && (
+              <div>
+                {detail.externally_modified && <p className="error">文稿已被外部修改，保存前请确认。</p>}
+                <textarea value={docContent} onChange={e => setDocContent(e.target.value)}
+                  rows={16} style={{width:'100%',fontFamily:'inherit'}} />
+                <button className="chip" onClick={async () => {
+                  await api('/api/commands/update-document', { method: 'POST',
+                    body: JSON.stringify({ command_id: cmdId(), document_id: selected.id,
+                      content: docContent }) })
+                  const doc = await api(`/api/documents/${selected.id}`)
+                  setDetail(doc); setDocContent(doc.content || '')
+                }}>保存</button>
               </div>
             )}
             <p>
