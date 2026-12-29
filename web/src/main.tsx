@@ -18,7 +18,7 @@ const cmdId = () => crypto.randomUUID()
 function App() {
   const [authed, setAuthed] = useState<boolean | null>(null)
   const [password, setPassword] = useState('')
-  const [view, setView] = useState<'concepts' | 'theories' | 'books' | 'projects' | 'inbox' | 'calendar' | 'events'>('concepts')
+  const [view, setView] = useState<'concepts' | 'theories' | 'books' | 'projects' | 'decisions' | 'inbox' | 'calendar' | 'events'>('concepts')
   const [objects, setObjects] = useState<Obj[]>([])
   const [events, setEvents] = useState<Ev[]>([])
   const [input, setInput] = useState('')
@@ -32,11 +32,13 @@ function App() {
   const [focus, setFocus] = useState<any>(null)
   const [cal, setCal] = useState<any>(null)
   const [detail, setDetail] = useState<any>(null)
+  const [stats, setStats] = useState<any>(null)
   const [detailInput, setDetailInput] = useState('')
   const openDetail = async (o: Obj) => {
     setSelected(o)
     if (o.kind === 'book') setDetail(await api(`/api/books/${o.id}`))
     else if (o.kind === 'project') setDetail(await api(`/api/projects/${o.id}`))
+    else if (['decision','risk','constraint'].includes(o.kind)) setDetail(await api(`/api/timeline/${o.id}`))
     else setDetail(null)
   }
   const detailCmd = async (path: string, body: any) => {
@@ -50,6 +52,8 @@ function App() {
     const end = new Date(monday); end.setDate(monday.getDate() + 7)
     api(`/api/calendar?from=${encodeURIComponent(monday.toISOString())}&to=${encodeURIComponent(end.toISOString())}`)
       .then(setCal)
+    api(`/api/focus/stats?from=${encodeURIComponent(monday.toISOString())}&to=${encodeURIComponent(end.toISOString())}`)
+      .then(setStats)
   }, [view])
   const [tick, setTick] = useState(0)
   const loadFocus = async () => setFocus(await api('/api/focus/current'))
@@ -69,7 +73,7 @@ function App() {
   const [error, setError] = useState('')
 
   const load = async () => {
-    const kind = view === 'concepts' ? 'concept' : view === 'inbox' ? 'inbox' : view === 'books' ? 'book' : view === 'projects' ? 'project' : ''
+    const kind = view === 'concepts' ? 'concept' : view === 'inbox' ? 'inbox' : view === 'books' ? 'book' : view === 'projects' ? 'project' : view === 'decisions' ? 'decision' : ''
     if (view === 'events') setEvents(await api('/api/events'))
     else if (view === 'theories') setTheories(await api('/api/theories'))
     else setObjects(await api(`/api/objects?kind=${kind}`))
@@ -99,18 +103,20 @@ function App() {
     const path = view === 'inbox' ? '/api/commands/create-inbox'
       : view === 'theories' ? '/api/commands/create-theory'
       : view === 'books' ? '/api/commands/create-book'
-      : view === 'projects' ? '/api/commands/create-project' : '/api/commands/create-concept'
+      : view === 'projects' ? '/api/commands/create-project'
+      : view === 'decisions' ? '/api/commands/create-timeline-object' : '/api/commands/create-concept'
     const body = view === 'inbox' ? { command_id: cmdId(), text }
       : view === 'theories' ? { command_id: cmdId(), name: text, layer: 1 }
       : view === 'books' ? { command_id: cmdId(), title: text }
       : view === 'projects' ? { command_id: cmdId(), name: text }
+      : view === 'decisions' ? { command_id: cmdId(), kind: 'decision', title: text }
       : { command_id: cmdId(), name: text }
     try { await api(path, { method: 'POST', body: JSON.stringify(body) }); setInput(''); await load() }
     catch (e: any) { setError(e.message) }
   }
 
   const nav = [
-    ['concepts', '🧠 认识 · 概念'], ['theories', '📚 理论体系'], ['books', '📖 阅读'], ['projects', '⚔️ 做事 · 项目'],
+    ['concepts', '🧠 认识 · 概念'], ['theories', '📚 理论体系'], ['books', '📖 阅读'], ['projects', '⚔️ 做事 · 项目'], ['decisions', '🧭 决策 · 风险 · 约束'],
     ['inbox', '📥 收集箱'], ['events', '🕘 时间线'],
   ] as const
   const openConcept = async (o: Obj) => {
@@ -158,6 +164,7 @@ function App() {
                 : view === 'theories' ? '输入理论名称，回车创建（默认第一层）'
                 : view === 'books' ? '输入书名，回车加入书架'
                 : view === 'projects' ? '输入项目名称，回车创建'
+                : view === 'decisions' ? '一句话建立决策，回车保存'
                 : '输入概念名称，回车创建'}
               onKeyDown={e => e.key === 'Enter' && submit()} />
           </div>
@@ -195,7 +202,7 @@ function App() {
             {objects.map(o => (
               <div key={o.id} className="row clickable"
                    onClick={() => view === 'concepts' ? openConcept(o) : openDetail(o)}>
-                <span>{view === 'inbox' ? '❓' : view === 'books' ? '📖' : view === 'projects' ? '⚔️' : '📄'}</span>
+                <span>{view === 'inbox' ? '❓' : view === 'books' ? '📖' : view === 'projects' ? '⚔️' : view === 'decisions' ? '🧭' : '📄'}</span>
                 <span className="row-title">{o.title}</span>
                 <span className="muted">{new Date(o.created_at).toLocaleDateString('zh-CN')}</span>
               </div>
@@ -313,6 +320,22 @@ function App() {
                   onKeyDown={async e => {
                     if (e.key !== 'Enter' || !detailInput.trim()) return
                     await detailCmd('/api/commands/create-task', { project_id: selected.id, title: detailInput })
+                    setDetailInput('')
+                  }} />
+              </div>
+            )}
+            {['decision','risk','constraint'].includes(selected.kind) && detail && (
+              <div>
+                <p className="muted">时间轴（只追加，不改写）</p>
+                {detail.entries.map((e: any) => (
+                  <div key={e.id} className="comment">{e.text}
+                    <span className="muted"> {e.entry_kind} · {new Date(e.occurred_at).toLocaleString('zh-CN')}</span></div>
+                ))}
+                <input value={detailInput} onChange={e => setDetailInput(e.target.value)}
+                  placeholder="追加思考 / 结果 / 改判，回车保存"
+                  onKeyDown={async e => {
+                    if (e.key !== 'Enter' || !detailInput.trim()) return
+                    await detailCmd('/api/commands/append-timeline', { owner_id: selected.id, text: detailInput })
                     setDetailInput('')
                   }} />
               </div>
