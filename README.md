@@ -27,3 +27,42 @@ APP_PASSWORD=dev cargo run --manifest-path server/Cargo.toml
 # 前端
 cd web && npm install && npm run dev
 ```
+
+## 本地构建并部署到 VM111
+
+前提：Mac 上有 Docker（OrbStack 或 Docker Desktop），能 SSH 到 VM111（192.168.50.214）。
+
+### 1. Mac 上构建 linux/amd64 镜像并导出
+
+```bash
+git clone https://github.com/TraceLines/personal-life.git
+cd personal-life
+docker buildx build --platform linux/amd64 -t personal-life:latest --load .
+docker save personal-life:latest | gzip > personal-life-image.tar.gz
+```
+
+### 2. 本地冒烟测试（可选但推荐）
+
+```bash
+cp .env.example .env   # 改掉三个值
+docker compose up -d
+open http://localhost:8787
+docker compose down
+```
+
+### 3. 传到 VM111 并部署
+
+```bash
+scp personal-life-image.tar.gz docker-compose.deploy.yml .env.example libai@192.168.50.214:~/
+ssh libai@192.168.50.214
+gunzip -c personal-life-image.tar.gz | sudo docker load
+cp .env.example .env   # 改掉三个值，与本地测试用不同的密码
+sudo docker compose -f docker-compose.deploy.yml up -d
+curl http://localhost:8787/api/health
+```
+
+浏览器打开 http://192.168.50.214:8787 登录验证。
+
+### 4. 以后发版
+
+重复 1 和 3；VM111 上 `docker compose -f docker-compose.deploy.yml up -d` 会用新镜像重建 app 容器，数据卷不动。数据库迁移在 app 启动时自动执行。
