@@ -31,6 +31,18 @@ function App() {
   const [commentInput, setCommentInput] = useState('')
   const [focus, setFocus] = useState<any>(null)
   const [cal, setCal] = useState<any>(null)
+  const [detail, setDetail] = useState<any>(null)
+  const [detailInput, setDetailInput] = useState('')
+  const openDetail = async (o: Obj) => {
+    setSelected(o)
+    if (o.kind === 'book') setDetail(await api(`/api/books/${o.id}`))
+    else if (o.kind === 'project') setDetail(await api(`/api/projects/${o.id}`))
+    else setDetail(null)
+  }
+  const detailCmd = async (path: string, body: any) => {
+    await api(path, { method: 'POST', body: JSON.stringify({ command_id: cmdId(), ...body }) })
+    if (selected) await openDetail(selected)
+  }
   useEffect(() => {
     if (view !== 'calendar') return
     const now = new Date(); const monday = new Date(now)
@@ -182,7 +194,7 @@ function App() {
           <div className="list">
             {objects.map(o => (
               <div key={o.id} className="row clickable"
-                   onClick={() => view === 'concepts' ? openConcept(o) : setSelected(o)}>
+                   onClick={() => view === 'concepts' ? openConcept(o) : openDetail(o)}>
                 <span>{view === 'inbox' ? '❓' : view === 'books' ? '📖' : view === 'projects' ? '⚔️' : '📄'}</span>
                 <span className="row-title">{o.title}</span>
                 <span className="muted">{new Date(o.created_at).toLocaleDateString('zh-CN')}</span>
@@ -241,6 +253,77 @@ function App() {
                   }} />
               </div>
             )}
+            {selected.kind === 'book' && detail && (
+              <div>
+                <p className="muted">电子扉页 · 阅读经历（{detail.readings.length}）</p>
+                {detail.readings.map((r: any, i: number) => (
+                  <div key={r.id} className="row">
+                    <span className="row-title">第{i + 1}次阅读 · {{reading:'阅读中',completed:'已完成',shelved:'已搁置',abandoned:'已放弃',browsed:'已浏览'}[r.status as string] || r.status}</span>
+                    <span className="muted">{new Date(r.started_at).toLocaleDateString('zh-CN')}
+                      {r.ended_at ? ` → ${new Date(r.ended_at).toLocaleDateString('zh-CN')}` : ''}</span>
+                    {r.status === 'reading' && ['completed','shelved','abandoned','browsed'].map(o => (
+                      <button key={o} className="chip" onClick={() =>
+                        detailCmd('/api/commands/finish-reading', { reading_id: r.id, outcome: o })}>
+                        {{completed:'完成',shelved:'搁置',abandoned:'放弃',browsed:'浏览'}[o]}
+                      </button>))}
+                  </div>
+                ))}
+                {!detail.readings.some((r: any) => r.status === 'reading') && (
+                  <button className="chip" onClick={() =>
+                    detailCmd('/api/commands/start-reading', { book_id: selected.id })}>
+                    {detail.readings.length ? '再次阅读' : '开始阅读'}
+                  </button>)}
+                <p className="muted">扉页短评与回响</p>
+                {detail.reflections.map((r: any) => (
+                  <div key={r.id} className="comment">{r.content}
+                    <span className="muted"> {new Date(r.written_at).toLocaleDateString('zh-CN')}</span></div>
+                ))}
+                <input value={detailInput} onChange={e => setDetailInput(e.target.value)}
+                  placeholder="写一句此刻的理解，回车留作扉页短评"
+                  onKeyDown={async e => {
+                    if (e.key !== 'Enter' || !detailInput.trim()) return
+                    await detailCmd('/api/commands/add-reflection', { book_id: selected.id, content: detailInput })
+                    setDetailInput('')
+                  }} />
+                <p className="muted">原文摘录（{detail.excerpts.length}）</p>
+                {detail.excerpts.map((x: any) => (
+                  <div key={x.id} className="comment">「{x.text}」
+                    {x.locator && <span className="muted"> {x.locator}</span>}</div>
+                ))}
+              </div>
+            )}
+            {selected.kind === 'project' && detail && (
+              <div>
+                {detail.delivery_condition && <p className="muted">交付条件：{detail.delivery_condition}</p>}
+                <p className="muted">任务（{detail.tasks.length}）</p>
+                {detail.tasks.map((t: any) => (
+                  <div key={t.id} className="row">
+                    <button className="chip" onClick={() =>
+                      detailCmd('/api/commands/set-task-status',
+                        { task_id: t.id, status: t.status === 'done' ? 'todo' : 'done' })}>
+                      {t.status === 'done' ? '☑' : '☐'}
+                    </button>
+                    <span className="row-title" style={t.status === 'done' ? {textDecoration:'line-through',color:'#9b9a97'} : {}}>{t.title}</span>
+                    <button className="chip" onClick={() =>
+                      detailCmd('/api/commands/promote-task', { task_id: t.id })}>提升为子项目</button>
+                  </div>
+                ))}
+                <input value={detailInput} onChange={e => setDetailInput(e.target.value)}
+                  placeholder="新任务，回车添加"
+                  onKeyDown={async e => {
+                    if (e.key !== 'Enter' || !detailInput.trim()) return
+                    await detailCmd('/api/commands/create-task', { project_id: selected.id, title: detailInput })
+                    setDetailInput('')
+                  }} />
+              </div>
+            )}
+            <p>
+              <button className="chip" onClick={async () => {
+                await api('/api/commands/archive-object', { method: 'POST',
+                  body: JSON.stringify({ command_id: cmdId(), object_id: selected.id }) })
+                setSelected(null); load()
+              }}>归档</button>
+            </p>
           </section>
         )}
       </main>

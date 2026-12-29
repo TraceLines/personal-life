@@ -114,10 +114,10 @@ pub(crate) async fn list_relations(State(s): State<AppState>, headers: HeaderMap
     if !authed(&s, &headers) { return unauthorized().into_response(); }
     let object = q.get("object").cloned().unwrap_or_default();
     let rows = sqlx::query(
-        "SELECT r.id, r.type_key, r.from_id, r.to_id, r.note, \
+        "SELECT r.id, r.type_key, r.from_id, r.to_id, r.note, rt.forward_name, rt.inverse_name, \
          COALESCE(cf.name, tf.name, inf.text, '') AS from_title, \
          COALESCE(ct.name, tt.name, int2.text, '') AS to_title \
-         FROM relations r \
+         FROM relations r JOIN relation_types rt ON rt.key = r.type_key \
          LEFT JOIN concepts cf ON cf.object_id = r.from_id \
          LEFT JOIN theories tf ON tf.object_id = r.from_id \
          LEFT JOIN inbox_items inf ON inf.object_id = r.from_id \
@@ -133,6 +133,8 @@ pub(crate) async fn list_relations(State(s): State<AppState>, headers: HeaderMap
         "from_title": r.get::<String, _>("from_title"),
         "to_title": r.get::<String, _>("to_title"),
         "note": r.get::<Option<String>, _>("note"),
+        "forward_name": r.get::<String, _>("forward_name"),
+        "inverse_name": r.get::<String, _>("inverse_name"),
     })).collect();
     Json(out).into_response()
 }
@@ -191,6 +193,8 @@ pub(crate) async fn list_comments(State(s): State<AppState>, headers: HeaderMap,
         .map(|r| serde_json::json!({
             "level": r.get::<i32, _>("level"),
             "note": r.get::<Option<String>, _>("note"),
+        "forward_name": r.get::<String, _>("forward_name"),
+        "inverse_name": r.get::<String, _>("inverse_name"),
             "created_at": r.get::<DateTime<Utc>, _>("created_at"),
         }));
     Json(serde_json::json!({"comments": comments, "mastery": mastery})).into_response()
