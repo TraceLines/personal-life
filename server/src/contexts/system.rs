@@ -191,7 +191,7 @@ pub(crate) async fn export(State(s): State<AppState>, headers: HeaderMap,
                   "excerpts", "reading_reflections", "products", "projects",
                   "tasks", "timeline_objects", "timeline_entries",
                   "focus_sessions", "time_blocks", "saved_views",
-                  "precise_references", "promotions"] {
+                  "precise_references", "promotions", "applicability"] {
         let filter = if shareable_only && table == "objects" {
             " WHERE policy_id = 'shareable'"
         } else { "" };

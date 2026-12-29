@@ -232,3 +232,69 @@ pub(crate) async fn promote_task(State(s): State<AppState>, headers: HeaderMap,
     match result { Ok(v) => (StatusCode::CREATED, Json(v)).into_response(),
                    Err(e) => e.into_response() }
 }
+
+// ---------- 约束适用关系（A38）：局部解除不影响其他适用对象 ----------
+
+#[derive(Deserialize)]
+pub(crate) struct ApplicabilityReq {
+    command_id: String, constraint_id: Uuid, applies_to: Uuid,
+}
+
+pub(crate) async fn add_applicability(State(s): State<AppState>, headers: HeaderMap,
+                                      Json(req): Json<ApplicabilityReq>) -> impl IntoResponse {
+    if !authed(&s, &headers) { return unauthorized().into_response(); }
+    let payload = serde_json::json!({"op": "add_applicability",
+        "constraint_id": req.constraint_id, "applies_to": req.applies_to});
+    let (cid, target) = (req.constraint_id, req.applies_to);
+    let result = run_command(&s, &req.command_id, &payload, |mut tx| async move {
+        // 校验确为约束对象
+        let kind: String = sqlx::query_scalar("SELECT kind FROM objects WHERE id=$1")
+            .bind(cid).fetch_one(&mut *tx).await?;
+        if kind != "constraint" { return Err(sqlx::Error::RowNotFound); }
+        let id = Uuid::new_v4();
+        sqlx::query("INSERT INTO applicability (id, constraint_id, applies_to) \
+                     VALUES ($1,$2,$3) ON CONFLICT DO NOTHING")
+            .bind(id).bind(cid).bind(target).execute(&mut *tx).await?;
+        Ok((tx, serde_json::json!({"id": id})))
+    }).await;
+    match result { Ok(v) => (StatusCode::CREATED, Json(v)).into_response(),
+                   Err(e) => e.into_response() }
+}
+
+pub(crate) async fn end_applicability(State(s): State<AppState>, headers: HeaderMap,
+                                      Json(req): Json<ApplicabilityReq>) -> impl IntoResponse {
+    if !authed(&s, &headers) { return unauthorized().into_response(); }
+    let payload = serde_json::json!({"op": "end_applicability",
+        "constraint_id": req.constraint_id, "applies_to": req.applies_to});
+    let (cid, target) = (req.constraint_id, req.applies_to);
+    let result = run_command(&s, &req.command_id, &payload, |mut tx| async move {
+        sqlx::query("UPDATE applicability SET valid_until=now() \
+                     WHERE constraint_id=$1 AND applies_to=$2 AND valid_until IS NULL")
+            .bind(cid).bind(target).execute(&mut *tx).await?;
+        Ok((tx, serde_json::json!({"ended": true})))
+    }).await;
+    match result { Ok(v) => Json(v).into_response(), Err(e) => e.into_response() }
+}
+
+pub(crate) async fn list_applicability(State(s): State<AppState>, headers: HeaderMap,
+                                       Query(q): Query<HashMap<String, String>>)
+    -> impl IntoResponse {
+    if !authed(&s, &headers) { return unauthorized().into_response(); }
+    let cid = q.get("constraint").cloned().unwrap_or_default();
+    let rows = sqlx::query(
+        "SELECT a.id, a.applies_to, a.valid_from, a.valid_until, \
+         COALESCE(pr.name, b.title, c.name, '') AS target_title \
+         FROM applicability a \
+         LEFT JOIN projects pr ON pr.object_id = a.applies_to \
+         LEFT JOIN books b ON b.object_id = a.applies_to \
+         LEFT JOIN concepts c ON c.object_id = a.applies_to \
+         WHERE ($1 = '' OR a.constraint_id::text = $1) ORDER BY a.created_at")
+        .bind(&cid).fetch_all(&s.pool).await.unwrap_or_default();
+    Json(serde_json::json!({"applicability": rows.iter().map(|r| serde_json::json!({
+        "id": r.get::<Uuid, _>("id"),
+        "applies_to": r.get::<Uuid, _>("applies_to"),
+        "target_title": r.get::<String, _>("target_title"),
+        "valid_from": r.get::<DateTime<Utc>, _>("valid_from"),
+        "valid_until": r.get::<Option<DateTime<Utc>>, _>("valid_until"),
+    })).collect::<Vec<_>>()})).into_response()
+}

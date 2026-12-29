@@ -18,7 +18,7 @@ const cmdId = () => crypto.randomUUID()
 function App() {
   const [authed, setAuthed] = useState<boolean | null>(null)
   const [password, setPassword] = useState('')
-  const [view, setView] = useState<'concepts' | 'theories' | 'books' | 'projects' | 'decisions' | 'documents' | 'search' | 'inbox' | 'calendar' | 'events'>('concepts')
+  const [view, setView] = useState<'concepts' | 'theories' | 'books' | 'projects' | 'decisions' | 'documents' | 'search' | 'all' | 'inbox' | 'calendar' | 'events'>('concepts')
   const [objects, setObjects] = useState<Obj[]>([])
   const [events, setEvents] = useState<Ev[]>([])
   const [input, setInput] = useState('')
@@ -37,6 +37,7 @@ function App() {
   const [docs, setDocs] = useState<any[]>([])
   const [docContent, setDocContent] = useState('')
   const [searchResults, setSearchResults] = useState<any>(null)
+  const [savedViews, setSavedViews] = useState<any>(null)
   const [detailInput, setDetailInput] = useState('')
   const openDetail = async (o: Obj) => {
     setSelected(o)
@@ -81,6 +82,7 @@ function App() {
     if (view === 'events') setEvents(await api('/api/events'))
     else if (view === 'theories') setTheories(await api('/api/theories'))
     else if (view === 'documents') setDocs(await api('/api/documents'))
+    else if (view === 'all') { setObjects(await api('/api/objects')); setSavedViews(await api('/api/views')) }
     else if (view === 'decisions') {
       const all = await Promise.all(['decision','risk','constraint'].map(k => api(`/api/objects?kind=${k}`)))
       setObjects(all.flat().sort((a: any, b: any) => b.created_at.localeCompare(a.created_at)))
@@ -109,6 +111,11 @@ function App() {
 
   const submit = async () => {
     const text = input.trim(); if (!text) return
+    if (view === 'all') {
+      await api('/api/commands/create-view', { method: 'POST',
+        body: JSON.stringify({ command_id: cmdId(), name: text, filter: {} }) })
+      setInput(''); setSavedViews(await api('/api/views')); return
+    }
     if (view === 'search') {
       setSearchResults(await api(`/api/search?q=${encodeURIComponent(text)}`)); return
     }
@@ -133,7 +140,7 @@ function App() {
   }
 
   const nav = [
-    ['concepts', '🧠 认识 · 概念'], ['theories', '📚 理论体系'], ['books', '📖 阅读'], ['projects', '⚔️ 做事 · 项目'], ['decisions', '🧭 决策 · 风险 · 约束'], ['documents', '📝 文稿'], ['search', '🔍 搜索'],
+    ['concepts', '🧠 认识 · 概念'], ['theories', '📚 理论体系'], ['books', '📖 阅读'], ['projects', '⚔️ 做事 · 项目'], ['decisions', '🧭 决策 · 风险 · 约束'], ['documents', '📝 文稿'], ['search', '🔍 搜索'], ['all', '🗂 全部对象'],
     ['inbox', '📥 收集箱'], ['events', '🕘 时间线'],
   ] as const
   const openConcept = async (o: Obj) => {
@@ -194,6 +201,7 @@ function App() {
                 : view === 'decisions' ? '一句话建立，回车保存'
                 : view === 'documents' ? '输入文稿标题，回车创建'
                 : view === 'search' ? '输入关键词，回车搜索'
+                : view === 'all' ? '输入视角名称，回车保存当前筛选'
                 : '输入概念名称，回车创建'}
               onKeyDown={e => e.key === 'Enter' && submit()} />
           </div>
@@ -253,12 +261,26 @@ function App() {
           </div>
         ) : (
           <div className="list">
+            {view === 'all' && savedViews?.views?.map((v: any) => (
+              <button key={v.id} className="chip" onClick={async () => {
+                const r = await api(`/api/views/${v.id}/run`)
+                setObjects(r.items.map((i: any) => ({ ...i, created_at: new Date().toISOString() })))
+              }}>{v.name}</button>
+            ))}
             {objects.map(o => (
               <div key={o.id} className="row clickable"
                    onClick={() => view === 'concepts' ? openConcept(o) : openDetail(o)}>
+                {view === 'inbox' && (
+                  <button className="chip" onClick={async e => {
+                    e.stopPropagation()
+                    await api('/api/commands/toggle-inbox', { method: 'POST',
+                      body: JSON.stringify({ command_id: cmdId(), object_id: o.id }) })
+                    load()
+                  }}>✓</button>
+                )}
                 <span>{view === 'inbox' ? '❓' : view === 'books' ? '📖' : view === 'projects' ? '⚔️' : view === 'decisions' ? '🧭' : '📄'}</span>
                 <span className="row-title">{o.title}</span>
-                <span className="muted">{new Date(o.created_at).toLocaleDateString('zh-CN')}</span>
+                <span className="muted">{view === 'all' ? o.kind + ' · ' : ''}{new Date(o.created_at).toLocaleDateString('zh-CN')}</span>
               </div>
             ))}
             {objects.length === 0 && <p className="muted empty">空空如也，从上面输入框开始。</p>}
@@ -278,7 +300,18 @@ function App() {
                     <span className="row-title">{e.group_name || e.concept_name}</span>
                   </div>
                 ))}
-                {outline.length === 0 && <p className="muted">大纲为空。在概念页建立关系后，可在此组织。</p>}
+                {outline.length === 0 && <p className="muted">大纲为空。</p>}
+                <input placeholder="输入已存在的概念名，回车加入大纲" onKeyDown={async e => {
+                  if (e.key !== 'Enter') return
+                  const v = (e.target as HTMLInputElement).value.trim(); if (!v) return
+                  const all = await api('/api/objects?kind=concept')
+                  const target = all.find((o: any) => o.title === v)
+                  if (!target) { setError('找不到该概念'); return }
+                  await api('/api/commands/add-outline-entry', { method: 'POST',
+                    body: JSON.stringify({ command_id: cmdId(), theory_id: selected.id,
+                      concept_id: target.id }) })
+                  setOutline(await api(`/api/theories/${selected.id}/outline`))
+                }} />
               </div>
             )}
             {selected.kind === 'concept' && (
@@ -298,6 +331,18 @@ function App() {
                     <span className="row-title">{r.from_title} —{r.type_key}→ {r.to_title}</span>
                   </div>
                 ))}
+                <p className="muted">建立关系：输入目标概念名（需已存在）</p>
+                <input placeholder="目标概念名，回车建立 requires 关系" onKeyDown={async e => {
+                  if (e.key !== 'Enter') return
+                  const v = (e.target as HTMLInputElement).value.trim(); if (!v) return
+                  const all = await api('/api/objects?kind=concept')
+                  const target = all.find((o: any) => o.title === v)
+                  if (!target) { setError('找不到该概念'); return }
+                  await api('/api/commands/create-relation', { method: 'POST',
+                    body: JSON.stringify({ command_id: cmdId(), type_key: 'requires',
+                      from_id: selected.id, to_id: target.id }) })
+                  openConcept(selected)
+                }} />
                 <p className="muted">我的理解（私人）</p>
                 {comments.map(c => (
                   <div key={c.id} className="comment">{c.text}
@@ -347,6 +392,11 @@ function App() {
                     setDetailInput('')
                   }} />
                 <p className="muted">原文摘录（{detail.excerpts.length}）</p>
+                <input placeholder="摘录原文，回车保存" onKeyDown={async e => {
+                  if (e.key !== 'Enter') return
+                  const v = (e.target as HTMLInputElement).value.trim(); if (!v) return
+                  await detailCmd('/api/commands/add-excerpt', { book_id: selected.id, text: v })
+                }} />
                 {detail.excerpts.map((x: any) => (
                   <div key={x.id} className="comment">「{x.text}」
                     {x.locator && <span className="muted"> {x.locator}</span>}</div>
