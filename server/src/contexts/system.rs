@@ -1,0 +1,205 @@
+//! 限界上下文（Bounded Context）模块。
+//! 本层为应用服务 + 基础设施的务实合并：命令处理、事务与 SQL 在此，
+//! 领域不变量由数据库约束与本模块校验共同保证。纯领域规则抽取见 docs/architecture.md。
+use crate::shared::*;
+use crate::imports::*;
+
+#[derive(Serialize)]
+pub(crate) struct ObjectOut {
+    id: Uuid,
+    kind: String,
+    title: String,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+    revision: i64,
+    archived_at: Option<DateTime<Utc>>,
+}
+
+pub(crate) async fn list_objects(State(s): State<AppState>, headers: HeaderMap,
+                      Query(q): Query<HashMap<String, String>>) -> impl IntoResponse {
+    if !authed(&s, &headers) { return unauthorized().into_response(); }
+    let kind = q.get("kind").cloned().unwrap_or_default();
+    let rows = sqlx::query(
+        "SELECT o.id, o.kind, COALESCE(c.name, t.name, b.title, rp.name, pr.name, pd.name, tl.title, i.text, '') AS title, o.created_at, \
+         o.updated_at, o.revision, o.archived_at FROM objects o \
+         LEFT JOIN concepts c ON c.object_id = o.id \
+         LEFT JOIN inbox_items i ON i.object_id = o.id \
+         LEFT JOIN theories t ON t.object_id = o.id \
+         LEFT JOIN books b ON b.object_id = o.id \
+         LEFT JOIN reading_plans rp ON rp.object_id = o.id \
+         LEFT JOIN projects pr ON pr.object_id = o.id \
+         LEFT JOIN products pd ON pd.object_id = o.id \
+         LEFT JOIN timeline_objects tl ON tl.object_id = o.id \
+         WHERE ($1 = '' OR o.kind = $1) ORDER BY o.created_at DESC LIMIT 500")
+        .bind(&kind).fetch_all(&s.pool).await.unwrap_or_default();
+    let out: Vec<ObjectOut> = rows.iter().map(|r| ObjectOut {
+        id: r.get("id"), kind: r.get("kind"), title: r.get("title"),
+        created_at: r.get("created_at"), updated_at: r.get("updated_at"),
+        revision: r.get("revision"), archived_at: r.get("archived_at"),
+    }).collect();
+    Json(out).into_response()
+}
+
+pub(crate) async fn get_object(State(s): State<AppState>, headers: HeaderMap,
+                    Path(id): Path<Uuid>) -> impl IntoResponse {
+    if !authed(&s, &headers) { return unauthorized().into_response(); }
+    let row = sqlx::query(
+        "SELECT o.id, o.kind, COALESCE(c.name, i.text, '') AS title, \
+         c.short_definition, o.created_at, o.updated_at, o.revision, o.archived_at \
+         FROM objects o LEFT JOIN concepts c ON c.object_id = o.id \
+         LEFT JOIN inbox_items i ON i.object_id = o.id WHERE o.id = $1")
+        .bind(id).fetch_optional(&s.pool).await.ok().flatten();
+    match row {
+        Some(r) => Json(serde_json::json!({
+            "id": r.get::<Uuid, _>("id"), "kind": r.get::<String, _>("kind"),
+            "title": r.get::<String, _>("title"),
+            "short_definition": r.get::<Option<String>, _>("short_definition"),
+            "created_at": r.get::<DateTime<Utc>, _>("created_at"),
+            "updated_at": r.get::<DateTime<Utc>, _>("updated_at"),
+            "revision": r.get::<i64, _>("revision"),
+            "archived_at": r.get::<Option<DateTime<Utc>>, _>("archived_at"),
+        })).into_response(),
+        None => (StatusCode::NOT_FOUND,
+                 Json(serde_json::json!({"error": "not found"}))).into_response(),
+    }
+}
+
+/// 幂等命令执行：同 command_id 同负载返回原回执；同 ID 换负载拒绝（A01/A02）。
+pub(crate) async fn run_command<F, Fut>(s: &AppState, command_id: &str, payload: &serde_json::Value, f: F)
+    -> Result<serde_json::Value, (StatusCode, Json<serde_json::Value>)>
+where F: FnOnce(sqlx::Transaction<'static, sqlx::Postgres>) -> Fut,
+      Fut: std::future::Future<Output = Result<(sqlx::Transaction<'static, sqlx::Postgres>,
+                                                  serde_json::Value), sqlx::Error>>
+{
+    let hash = hex::encode(Sha256::digest(payload.to_string().as_bytes()));
+    if let Ok(Some(row)) = sqlx::query(
+        "SELECT payload_hash, response FROM command_receipts WHERE command_id = $1")
+        .bind(command_id).fetch_optional(&s.pool).await {
+        if row.get::<String, _>("payload_hash") != hash {
+            return Err((StatusCode::CONFLICT,
+                Json(serde_json::json!({"error": "command_id 已用于不同负载"}))));
+        }
+        return Ok(row.get("response"));
+    }
+    let tx = s.pool.begin().await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR,
+        Json(serde_json::json!({"error": e.to_string()}))))?;
+    let (mut tx, response) = f(tx).await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR,
+        Json(serde_json::json!({"error": e.to_string()}))))?;
+    sqlx::query("INSERT INTO command_receipts (command_id, payload_hash, response) \
+                 VALUES ($1, $2, $3)")
+        .bind(command_id).bind(&hash).bind(&response)
+        .execute(&mut *tx).await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": e.to_string()}))))?;
+    tx.commit().await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR,
+        Json(serde_json::json!({"error": e.to_string()}))))?;
+    Ok(response)
+}
+
+#[derive(Deserialize)]
+pub(crate) struct CreateConceptReq { command_id: String, name: String }
+
+pub(crate) async fn create_concept(State(s): State<AppState>, headers: HeaderMap,
+                        Json(req): Json<CreateConceptReq>) -> impl IntoResponse {
+    if !authed(&s, &headers) { return unauthorized().into_response(); }
+    let name = req.name.trim().to_string();
+    if name.is_empty() {
+        return (StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": "名称不能为空"}))).into_response();
+    }
+    let payload = serde_json::json!({"op": "create_concept", "name": name});
+    let cmd = req.command_id.clone();
+    let result = run_command(&s, &req.command_id, &payload, |mut tx| async move {
+        let id = Uuid::new_v4();
+        sqlx::query("INSERT INTO objects (id, kind) VALUES ($1, 'concept')")
+            .bind(id).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO concepts (object_id, name) VALUES ($1, $2)")
+            .bind(id).bind(&name).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO events (id, action, subject_id, command_id) \
+                     VALUES ($1, 'ConceptCreated', $2, $3)")
+            .bind(Uuid::new_v4()).bind(id).bind(&cmd).execute(&mut *tx).await?;
+        Ok((tx, serde_json::json!({"id": id, "kind": "concept", "title": name})))
+    }).await;
+    match result {
+        Ok(v) => (StatusCode::CREATED, Json(v)).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct CreateInboxReq { command_id: String, text: String,
+                        #[serde(default = "default_question")] item_kind: String }
+pub(crate) fn default_question() -> String { "question".to_string() }
+
+pub(crate) async fn create_inbox(State(s): State<AppState>, headers: HeaderMap,
+                      Json(req): Json<CreateInboxReq>) -> impl IntoResponse {
+    if !authed(&s, &headers) { return unauthorized().into_response(); }
+    let text = req.text.trim().to_string();
+    if text.is_empty() {
+        return (StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": "内容不能为空"}))).into_response();
+    }
+    let payload = serde_json::json!({"op": "create_inbox", "text": text,
+                                     "item_kind": req.item_kind});
+    let cmd = req.command_id.clone();
+    let kind = req.item_kind.clone();
+    let result = run_command(&s, &req.command_id, &payload, |mut tx| async move {
+        let id = Uuid::new_v4();
+        sqlx::query("INSERT INTO objects (id, kind) VALUES ($1, 'inbox')")
+            .bind(id).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO inbox_items (object_id, item_kind, text) VALUES ($1,$2,$3)")
+            .bind(id).bind(&kind).bind(&text).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO events (id, action, subject_id, command_id) \
+                     VALUES ($1, 'QuestionRaised', $2, $3)")
+            .bind(Uuid::new_v4()).bind(id).bind(&cmd).execute(&mut *tx).await?;
+        Ok((tx, serde_json::json!({"id": id, "kind": "inbox", "title": text})))
+    }).await;
+    match result {
+        Ok(v) => (StatusCode::CREATED, Json(v)).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+pub(crate) async fn list_events(State(s): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if !authed(&s, &headers) { return unauthorized().into_response(); }
+    let rows = sqlx::query(
+        "SELECT e.id, e.action, e.subject_id, e.occurred_at, \
+         COALESCE(c.name, i.text, '') AS title FROM events e \
+         LEFT JOIN concepts c ON c.object_id = e.subject_id \
+         LEFT JOIN inbox_items i ON i.object_id = e.subject_id \
+         ORDER BY e.occurred_at DESC LIMIT 200")
+        .fetch_all(&s.pool).await.unwrap_or_default();
+    let out: Vec<_> = rows.iter().map(|r| serde_json::json!({
+        "id": r.get::<Uuid, _>("id"), "action": r.get::<String, _>("action"),
+        "subject_id": r.get::<Uuid, _>("subject_id"),
+        "occurred_at": r.get::<DateTime<Utc>, _>("occurred_at"),
+        "title": r.get::<String, _>("title"),
+    })).collect();
+    Json(out).into_response()
+}
+
+pub(crate) async fn export(State(s): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if !authed(&s, &headers) { return unauthorized().into_response(); }
+    let mut tables = serde_json::Map::new();
+    for table in ["objects", "concepts", "inbox_items", "events",
+                  "theories", "outline_entries", "relation_types", "relations",
+                  "comments", "mastery_changes", "documents", "bindings",
+                  "books", "reading_plans", "reading_plan_entries", "readings",
+                  "excerpts", "reading_reflections", "products", "projects",
+                  "tasks", "timeline_objects", "timeline_entries",
+                  "focus_sessions", "time_blocks", "saved_views"] {
+        let q = format!(
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM {table} t");
+        let raw: String = sqlx::query_scalar(&q)
+            .fetch_one(&s.pool).await.unwrap_or_else(|_| "[]".into());
+        tables.insert(table.to_string(),
+            serde_json::from_str(&raw).unwrap_or(serde_json::json!([])));
+    }
+    let mut h = HeaderMap::new();
+    h.insert(header::CONTENT_DISPOSITION,
+             "attachment; filename=\"personal-life-export.json\"".parse().unwrap());
+    (h, Json(serde_json::json!({
+        "format": "personal-life-export", "version": 1,
+        "exported_at": Utc::now(), "tables": tables,
+    }))).into_response()
+}
+
